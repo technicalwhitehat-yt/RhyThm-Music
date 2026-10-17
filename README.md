@@ -2,10 +2,10 @@
   <img src="img/rhythm_logo.png" alt="Rhythm Music Logo" width="130" style="border-radius: 28px; box-shadow: 0 10px 30px rgba(124, 77, 255, 0.45);" />
 </p>
 
-<h1 align="center">🎵 Rhythm Music v2.1</h1>
+<h1 align="center">🎵 Rhythm Music - Free &amp; Ad-Free Music Streaming Player</h1>
 
 <p align="center">
-  <b>A modern, open-source, ad-free, high-fidelity music streaming and offline player crafted with passion.</b>
+  <b>A modern, open-source, 100% ad-free, high-fidelity music streaming and offline player for Android &amp; Windows, crafted by Technical White Hat.</b>
 </p>
 
 <p align="center">
@@ -29,6 +29,7 @@
 - [Technical Architecture & Transparency (For Developers)](#-technical-architecture--transparency-for-developers)
 - [Permissions & Privacy](#-permissions--privacy)
 - [Building from Source](#-building-from-source)
+- [Frequently Asked Questions (FAQ)](#-frequently-asked-questions-faq)
 - [Connect with Developer](#-connect-with-the-developer)
 - [Developer’s Note & Dedication](#-developers-note--dedication)
 - [License](#-license)
@@ -232,6 +233,42 @@ flutter build windows --release
 Compiled APKs will be located in:
 `build/app/outputs/flutter-apk/`
 
+---
+
+## ❓ Frequently Asked Questions (FAQ)
+
+<details>
+<summary><b>Is Rhythm Music really 100% free and ad-free?</b></summary>
+<br>
+Yes, absolutely! Rhythm Music is an open-source project licensed under the MIT License. It does not contain banner advertisements, audio ads, pop-ups, subscription tiers, or premium paywalls.
+</details>
+
+<details>
+<summary><b>Where can I download the latest Rhythm Music APK?</b></summary>
+<br>
+You can always download the latest official release builds from our <a href="https://github.com/technicalwhitehat-yt/RhyThm-Music/releases/latest">GitHub Releases</a> page or visit our official website at <a href="https://rhythm-music.free.nf/">rhythm-music.free.nf</a>.
+</details>
+
+<details>
+<summary><b>Which APK should I install on my Android phone?</b></summary>
+<br>
+- <b>arm64-v8a APK</b> (~12 MB): Recommended for almost all modern Android phones (Snapdragon, MediaTek, Exynos, Tensor) for fastest performance and smallest file size.
+- <b>Universal APK</b> (~32 MB): Compatible with all Android devices, including older phones, 32-bit devices, and Android TVs.
+</details>
+
+<details>
+<summary><b>Can I play music offline without an active internet connection?</b></summary>
+<br>
+Yes! Rhythm Music features an integrated offline player and download manager. You can download your favorite tracks directly to local storage and enjoy seamless offline playback anytime without internet data.
+</details>
+
+<details>
+<summary><b>Who is developing Rhythm Music?</b></summary>
+<br>
+Rhythm Music is conceived, developed, and maintained by <b>Technical White Hat</b> (Afsar Ali). Feel free to join the community on <a href="https://t.me/technicalwhitehat">Telegram</a> or subscribe on <a href="https://www.youtube.com/@technicalwhitehat">YouTube</a>.
+</details>
+
+---
 
 ## 🌐 Connect with the Developer
 
