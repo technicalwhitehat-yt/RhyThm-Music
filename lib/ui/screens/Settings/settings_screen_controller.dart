@@ -54,7 +54,7 @@ class SettingsScreenController extends GetxController {
   final maxCacheSizeMb = 0.obs; // 0 = Auto (device-aware smart limit)
   final wifiAutoCacheEnabled = true.obs;
   final cacheStatsSummary = ''.obs;
-  final currentVersion = "V2.3.4";
+  final currentVersion = "V2.3.5";
   final appStorageType = "internal".obs;
 
   @override
