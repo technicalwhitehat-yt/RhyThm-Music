@@ -27,11 +27,20 @@ import 'package:rhythm_music/services/stream_service.dart';
 //   }
 // }
 
-Future<Map<String, dynamic>> getStreamInfo(String songId, dynamic token) async {
-  if (songId.substring(0, 4) == "MPED") {
+Future<Map<String, dynamic>> getStreamInfo(
+  String songId, [
+  dynamic token,
+  bool bypassPrimary = false,
+]) async {
+  if (songId.length >= 4 && songId.substring(0, 4) == "MPED") {
     songId = songId.substring(4);
   }
-  BackgroundIsolateBinaryMessenger.ensureInitialized(token);
-  final playerResponse = (await StreamProvider.fetch(songId));
+  if (token != null) {
+    try {
+      BackgroundIsolateBinaryMessenger.ensureInitialized(token);
+    } catch (_) {}
+  }
+  final playerResponse =
+      await StreamProvider.fetch(songId, bypassPrimary: bypassPrimary);
   return playerResponse.hmStreamingData;
 }

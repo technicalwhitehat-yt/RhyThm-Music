@@ -6,7 +6,6 @@ import 'package:get/get.dart';
 import 'package:rhythm_music/services/permission_service.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:permission_handler/permission_handler.dart';
 
 import '../../../utils/update_check_flag_file.dart';
 import 'package:audio_service/audio_service.dart';
@@ -21,6 +20,7 @@ import '/ui/player/player_controller.dart';
 import '../Home/home_screen_controller.dart';
 import '/ui/utils/theme_controller.dart';
 import '/services/app_storage_service.dart';
+import '../../../services/smart_audio_cache_manager.dart';
 import 'package:terminate_restart/terminate_restart.dart';
 
 class SettingsScreenController extends GetxController {
@@ -51,7 +51,7 @@ class SettingsScreenController extends GetxController {
   final backgroundPlayEnabled = true.obs;
   final restorePlaybackSession = false.obs;
   final cacheHomeScreenData = true.obs;
-  final currentVersion = "V2.1.0";
+  final currentVersion = "V2.3.1";
   final appStorageType = "internal".obs;
 
   @override
@@ -91,7 +91,7 @@ class SettingsScreenController extends GetxController {
     noOfHomeScreenContent.value = setBox.get("noOfHomeScreenContent") ?? 3;
     isTransitionAnimationDisabled.value =
         setBox.get("isTransitionAnimationDisabled") ?? false;
-    cacheSongs.value = setBox.get('cacheSongs') ?? false;
+    cacheSongs.value = setBox.get('cacheSongs') ?? true;
     themeModetype.value = ThemeType.values[setBox.get('themeModeType') ?? 0];
     skipSilenceEnabled.value =
         isDesktop ? false : setBox.get("skipSilenceEnabled");
@@ -129,7 +129,7 @@ class SettingsScreenController extends GetxController {
         setBox.get('stopPlyabackOnSwipeAway') ?? false;
     if (GetPlatform.isAndroid) {
       isIgnoringBatteryOptimizations.value =
-          (await Permission.ignoreBatteryOptimizations.isGranted);
+          await PermissionService.isBatteryOptimizationIgnored();
     }
     autoDownloadFavoriteSongEnabled.value =
         setBox.get("autoDownloadFavoriteSongEnabled") ?? false;
@@ -241,6 +241,13 @@ class SettingsScreenController extends GetxController {
     } catch (e) {}
   }
 
+  Future<void> clearAudioCache() async {
+    await SmartAudioCacheManager().clearAllCache();
+    if (Hive.isBoxOpen('SongsUrlCache')) {
+      await Hive.box('SongsUrlCache').clear();
+    }
+  }
+
   void resetDownloadLocation() async {
     final defaultPath = await AppStorageService.getDefaultDownloadDirectory();
     setBox.put("downloadLocationPath", defaultPath);
@@ -305,10 +312,15 @@ class SettingsScreenController extends GetxController {
     backgroundPlayEnabled.value = val;
   }
 
-  Future<void> enableIgnoringBatteryOptimizations() async {
-    await Permission.ignoreBatteryOptimizations.request();
+  Future<void> refreshBatteryOptimizationStatus() async {
+    if (!GetPlatform.isAndroid) return;
     isIgnoringBatteryOptimizations.value =
-        await Permission.ignoreBatteryOptimizations.isGranted;
+        await PermissionService.isBatteryOptimizationIgnored();
+  }
+
+  Future<void> enableIgnoringBatteryOptimizations() async {
+    await PermissionService.requestOrOpenBatteryOptimizationSettings();
+    await refreshBatteryOptimizationStatus();
   }
 
   void toggleAutoOpenPlayer(bool val) {

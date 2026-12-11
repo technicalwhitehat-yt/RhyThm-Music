@@ -18,6 +18,7 @@ import '/models/album.dart';
 import '/models/artist.dart';
 import '/models/media_Item_builder.dart';
 import '/models/playlist.dart';
+import '/services/smart_audio_cache_manager.dart';
 
 class LibrarySongsController extends GetxController {
   late RxList<MediaItem> librarySongsList = RxList();
@@ -54,6 +55,22 @@ class LibrarySongsController extends GetxController {
           .toList());
       //printINFO("all files: $downloadedFiles \n $songsList");
     }
+
+    // Also include songs stored in SmartAudioCache
+    try {
+      final smartDir = SmartAudioCacheManager().cacheDirectory;
+      if (smartDir.existsSync()) {
+        for (final f in smartDir.listSync()) {
+          final name = f.path.split(Platform.pathSeparator).last;
+          if (name.endsWith('.m4a') || name.endsWith('.mp4') || name.endsWith('.mp3')) {
+            final sId = name.substring(0, name.lastIndexOf('.'));
+            if (sId.isNotEmpty && !songsList.contains(sId)) {
+              songsList.add(sId);
+            }
+          }
+        }
+      }
+    } catch (_) {}
 
     final box = Hive.box("SongsCache");
     for (var element in box.keys) {
@@ -114,6 +131,12 @@ class LibrarySongsController extends GetxController {
     } else {
       final cacheDir = (await getTemporaryDirectory()).path;
       filePath = "$cacheDir/cachedSongs/${item.id}.mp3";
+      try {
+        final smartPath = await SmartAudioCacheManager().getCachedAudioPath(item.id);
+        if (smartPath != null && await File(smartPath).exists()) {
+          await File(smartPath).delete();
+        }
+      } catch (_) {}
     }
 
     if (await (File(filePath)).exists()) {

@@ -1,14 +1,82 @@
 import 'dart:io';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '/native_bindings/andrid_utils.dart' show SDKInt;
 
 class PermissionService {
+  static const MethodChannel _systemChannel =
+      MethodChannel('com.twh.rhythm_music/system_utils');
+
   static int _getSdkInt() {
     try {
       return SDKInt.Companion.getSDKInt();
     } catch (_) {
       return 33; // Default to modern Android if JNI binding fails
+    }
+  }
+
+  static Future<bool> isBatteryOptimizationIgnored() async {
+    if (!GetPlatform.isAndroid) return true;
+    try {
+      return await Permission.ignoreBatteryOptimizations.isGranted;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> requestIgnoreBatteryOptimizations() async {
+    if (!GetPlatform.isAndroid) return true;
+    try {
+      final isGranted = await Permission.ignoreBatteryOptimizations.isGranted;
+      if (!isGranted) {
+        final status = await Permission.ignoreBatteryOptimizations.request();
+        return status.isGranted;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Opens Android's Battery Optimization settings page directly.
+  static Future<bool> openBatteryOptimizationSettings() async {
+    if (!GetPlatform.isAndroid) return true;
+    try {
+      final res = await _systemChannel.invokeMethod<bool>(
+        'openBatteryOptimizationSettings',
+      );
+      return res ?? false;
+    } catch (_) {
+      try {
+        return await openAppSettings();
+      } catch (_) {
+        return false;
+      }
+    }
+  }
+
+  /// Requests battery optimization exemption via OS prompt, and if not granted
+  /// (e.g. OEM restriction), navigates directly to Battery Optimization Settings.
+  static Future<bool> requestOrOpenBatteryOptimizationSettings() async {
+    if (!GetPlatform.isAndroid) return true;
+    final granted = await requestIgnoreBatteryOptimizations();
+    if (granted) return true;
+    await openBatteryOptimizationSettings();
+    return await isBatteryOptimizationIgnored();
+  }
+
+  /// Returns free disk bytes available at [path], or null if unavailable.
+  static Future<int?> getAvailableStorageBytes(String path) async {
+    if (!GetPlatform.isAndroid) return null;
+    try {
+      final bytes = await _systemChannel.invokeMethod<int>(
+        'getAvailableStorageBytes',
+        {'path': path},
+      );
+      return bytes;
+    } catch (_) {
+      return null;
     }
   }
 

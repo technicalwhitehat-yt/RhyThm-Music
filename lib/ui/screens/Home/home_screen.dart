@@ -195,18 +195,22 @@ class Body extends StatelessWidget {
                     : Obx(() {
                         // dispose all detachached scroll controllers
                         homeScreenController.disposeDetachedScrollControllers();
+                        final quickPicksScrollController = ScrollController();
+                        if (homeScreenController.isContentFetched.value) {
+                          homeScreenController.contentScrollControllers
+                              .add(quickPicksScrollController);
+                        }
                         final items = homeScreenController
                                 .isContentFetched.value
                             ? [
-                                Obx(() {
-                                  final scrollController = ScrollController();
-                                  homeScreenController.contentScrollControllers
-                                      .add(scrollController);
-                                  return QuickPicksWidget(
-                                      content:
-                                          homeScreenController.quickPicks.value,
-                                      scrollController: scrollController);
-                                }),
+                                Obx(() => homeScreenController
+                                        .quickPicks.value.songList.isNotEmpty
+                                    ? QuickPicksWidget(
+                                        content: homeScreenController
+                                            .quickPicks.value,
+                                        scrollController:
+                                            quickPicksScrollController)
+                                    : const SizedBox.shrink()),
                                 ...getWidgetList(
                                     homeScreenController.middleContent,
                                     homeScreenController),

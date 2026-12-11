@@ -19,6 +19,8 @@ import '../screens/Home/home_screen_controller.dart';
 import '../widgets/sliding_up_panel.dart';
 import '/models/durationstate.dart';
 import '/services/music_service.dart';
+import '../../services/playback_tracker.dart';
+import '../../services/smart_audio_cache_manager.dart';
 
 class PlayerController extends GetxController
     with GetSingleTickerProviderStateMixin {
@@ -170,13 +172,12 @@ class PlayerController extends GetxController
         buttonState.value = PlayButtonState.loading;
       } else if (processingState == AudioProcessingState.buffering) {
         buttonState.value = PlayButtonState.loading;
+      } else if (processingState == AudioProcessingState.completed) {
+        buttonState.value = PlayButtonState.loading;
       } else if (!isPlaying || processingState == AudioProcessingState.error) {
         buttonState.value = PlayButtonState.paused;
-      } else if (processingState != AudioProcessingState.completed) {
-        buttonState.value = PlayButtonState.playing;
       } else {
-        _audioHandler.seek(Duration.zero);
-        _audioHandler.pause();
+        buttonState.value = PlayButtonState.playing;
       }
     });
   }
@@ -191,11 +192,13 @@ class PlayerController extends GetxController
           cancelSleepTimer();
         }
       }
-      progressBarStatus.update((val) {
-        val!.current = position;
-        val.buffered = oldState.buffered;
-        val.total = oldState.total;
-      });
+      if (oldState.current.inMilliseconds != position.inMilliseconds) {
+        progressBarStatus.update((val) {
+          val!.current = position;
+          val.buffered = oldState.buffered;
+          val.total = oldState.total;
+        });
+      }
     });
   }
 
@@ -212,11 +215,13 @@ class PlayerController extends GetxController
           _newSongFlag = false;
         }
       }
-      progressBarStatus.update((val) {
-        val!.buffered = playbackState.bufferedPosition;
-        val.current = oldState.current;
-        val.total = oldState.total;
-      });
+      if (oldState.buffered != playbackState.bufferedPosition) {
+        progressBarStatus.update((val) {
+          val!.buffered = playbackState.bufferedPosition;
+          val.current = oldState.current;
+          val.total = oldState.total;
+        });
+      }
     });
   }
 
@@ -297,6 +302,12 @@ class PlayerController extends GetxController
   ///songs into Queue
   Future<void> pushSongToQueue(MediaItem? mediaItem,
       {String? playlistid, bool radio = false}) async {
+    PlaybackTracker.startTrace(
+      songId: mediaItem?.id ?? '',
+      songTitle: mediaItem?.title ?? '',
+      trigger: radio ? 'Radio Selection' : 'Song Tap',
+    );
+
     /// update playing from value
     playinfrom.value = PlaylingFrom(
         type: PlaylingFromType.SELECTION,
@@ -306,7 +317,7 @@ class PlayerController extends GetxController
     isRadioModeOn = radio;
 
     Future.delayed(
-      Duration.zero,
+      playlistid != null ? Duration.zero : const Duration(milliseconds: 250),
       () async {
         try {
           final content = await _musicServices.getWatchPlaylist(
@@ -363,6 +374,13 @@ class PlayerController extends GetxController
   Future<void> playPlayListSong(List<MediaItem> mediaItems, int index,
       {PlaylingFrom? playfrom}) async {
     isRadioModeOn = false;
+    if (index >= 0 && index < mediaItems.length) {
+      PlaybackTracker.startTrace(
+        songId: mediaItems[index].id,
+        songTitle: mediaItems[index].title,
+        trigger: 'Playlist/Album Song Tap',
+      );
+    }
     //open player pane,set current song and push first song into playing list,
 
     /// update playing from value
@@ -664,6 +682,8 @@ class PlayerController extends GetxController
       // ignore: empty_catches
     } catch (e) {}
     isCurrentSongFav.value = !isCurrentSongFav.value;
+    SmartAudioCacheManager()
+        .setSongFavorite(currMediaItem.id, isCurrentSongFav.value);
     if (Get.find<SettingsScreenController>()
             .autoDownloadFavoriteSongEnabled
             .isTrue &&

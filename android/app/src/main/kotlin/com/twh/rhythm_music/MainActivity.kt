@@ -3,6 +3,8 @@ package com.twh.rhythm_music
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.StatFs
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -11,9 +13,45 @@ import java.io.File
 
 class MainActivity : AudioServiceActivity() {
     private val CHANNEL = "com.twh.rhythm_music/package_installer"
+    private val SYSTEM_CHANNEL = "com.twh.rhythm_music/system_utils"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SYSTEM_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "openBatteryOptimizationSettings" -> {
+                    try {
+                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        try {
+                            val appSettingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:${applicationContext.packageName}")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(appSettingsIntent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("SETTINGS_ERROR", e.message, null)
+                        }
+                    }
+                }
+                "getAvailableStorageBytes" -> {
+                    try {
+                        val path = call.argument<String>("path") ?: filesDir.absolutePath
+                        val stat = StatFs(path)
+                        result.success(stat.availableBytes)
+                    } catch (e: Exception) {
+                        result.error("STATFS_ERROR", e.message, null)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             if (call.method == "installApk") {

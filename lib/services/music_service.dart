@@ -12,6 +12,7 @@ import '/models/playlist.dart';
 import '/services/utils.dart';
 import 'constant.dart';
 import 'continuations.dart';
+import 'n_param_decoder.dart';
 import 'nav_parser.dart';
 
 enum AudioQuality {
@@ -57,6 +58,10 @@ class MusicServices extends getx.GetxService {
     _context['playbackContext'] = {
       'contentPlaybackContext': {'signatureTimestamp': signatureTimestamp},
     };
+
+    // Flow's PipePipeNsigDecoder.warmUp() — fetch PipePipe player ID in
+    // background so the first song's n-transform doesn't pay the round trip.
+    NParamDecoder.warmup();
 
     final appPrefsBox = Hive.box('AppPrefs');
     hlCode = appPrefsBox.get('contentLanguage') ?? "en";
@@ -110,22 +115,37 @@ class MusicServices extends getx.GetxService {
   }
 
   Future<Response> _sendRequest(String action, Map<dynamic, dynamic> data,
-      {additionalParams = ""}) async {
+      {additionalParams = "", int retryCount = 0, int maxRetries = 3}) async {
     //print("$baseUrl$action$fixedParms$additionalParams          data:$data");
     try {
       final response =
           await dio.post("$baseUrl$action$fixedParms$additionalParams",
               options: Options(
                 headers: _headers,
+                sendTimeout: const Duration(seconds: 8),
+                receiveTimeout: const Duration(seconds: 10),
               ),
               data: data);
 
       if (response.statusCode == 200) {
         return response;
+      } else if (retryCount < maxRetries) {
+        await Future.delayed(Duration(milliseconds: 500 * (1 << retryCount)));
+        return await _sendRequest(action, data,
+            additionalParams: additionalParams,
+            retryCount: retryCount + 1,
+            maxRetries: maxRetries);
       } else {
-        return await _sendRequest(action, data, additionalParams: additionalParams);
+        throw NetworkError();
       }
     } on DioException {
+      if (retryCount < maxRetries) {
+        await Future.delayed(Duration(milliseconds: 500 * (1 << retryCount)));
+        return await _sendRequest(action, data,
+            additionalParams: additionalParams,
+            retryCount: retryCount + 1,
+            maxRetries: maxRetries);
+      }
       throw NetworkError();
     }
   }
@@ -171,9 +191,14 @@ class MusicServices extends getx.GetxService {
     }
     final response = (await _sendRequest('browse', data)).data;
     final results = nav(response, single_column_tab + section_list);
-    results.removeAt(0);
-    for (dynamic result in results) {
-      charts.add(parseChartsItem(result));
+    if (results is List && results.isNotEmpty) {
+      results.removeAt(0);
+      for (dynamic result in results) {
+        final parsed = parseChartsItem(result);
+        if (parsed.isNotEmpty) {
+          charts.add(parsed);
+        }
+      }
     }
 
     return charts;
@@ -310,11 +335,19 @@ class MusicServices extends getx.GetxService {
 
   dynamic getContentRelatedToSong(String videoId, String hlCode) async {
     final params = await getWatchPlaylist(videoId: videoId, onlyRelated: true);
-    final data = Map.from(_context);
+    if (params['related'] == null) return [];
+    final data = Map<String, dynamic>.from(_context);
+    final client = Map<String, dynamic>.from(
+        (_context['context'] as Map)['client'] as Map);
+    client['hl'] = hlCode;
+    data['context'] = {
+      ...(_context['context'] as Map),
+      'client': client,
+    };
     data['browseId'] = params['related'];
-    data['context']['client']['hl'] = hlCode;
     final response = (await _sendRequest('browse', data)).data;
     final sections = nav(response, ['contents'] + section_list);
+    if (sections is! List) return [];
     final x = parseMixedContent(sections);
     return x;
   }

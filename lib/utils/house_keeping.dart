@@ -7,23 +7,45 @@ import 'package:hive/hive.dart';
 import 'package:path_provider/path_provider.dart';
 import '../services/app_storage_service.dart';
 import '../services/utils.dart';
+import '../services/smart_audio_cache_manager.dart';
 import 'helper.dart';
 
 void startHouseKeeping() {
   removeExpiredSongsUrlFromDb();
+  SmartAudioCacheManager().runEvictionPolicy();
 }
 
 Future<void> removeExpiredSongsUrlFromDb() async {
   try {
+    if (!Hive.isBoxOpen("SongsUrlCache")) return;
     final songsUrlCacheBox = Hive.box("SongsUrlCache");
     final songsUrlCacheKeysList =
         songsUrlCacheBox.keys.whereType<String>().toList();
     for (var i = 0; i < songsUrlCacheKeysList.length; i++) {
       final songUrlKey = songsUrlCacheKeysList[i];
-      final streamData = songsUrlCacheBox.get(songUrlKey)[1];
-      if (streamData == null ||
-          streamData.runtimeType == String ||
-          (streamData != null && isExpired(url: streamData['url'] as String))) {
+      try {
+        final rawData = songsUrlCacheBox.get(songUrlKey);
+        if (rawData == null) {
+          await songsUrlCacheBox.delete(songUrlKey);
+          continue;
+        }
+
+        String? testUrl;
+        if (rawData is Map) {
+          testUrl = (rawData['highQualityAudio']?['url'] ??
+                  rawData['lowQualityAudio']?['url'])
+              ?.toString();
+        } else if (rawData is List && rawData.length > 1 && rawData[1] is Map) {
+          testUrl = (rawData[1]['url'])?.toString();
+        } else if (rawData is String) {
+          testUrl = rawData;
+        }
+
+        if (testUrl == null || testUrl.isEmpty || isExpired(url: testUrl)) {
+          await songsUrlCacheBox.delete(songUrlKey);
+        }
+      } catch (entryErr) {
+        // Corrupted entry: delete it
         await songsUrlCacheBox.delete(songUrlKey);
       }
     }

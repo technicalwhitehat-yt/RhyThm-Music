@@ -146,15 +146,16 @@ List<Map<String, dynamic>> parseMixedContent(List<dynamic> rows) {
   //inspect(rows);
 
   for (var row in rows) {
+    if (row is! Map || row.isEmpty) continue;
     dynamic title;
-    dynamic contents = [];
+    final List<dynamic> contents = [];
     if (description_shelf[0] == row.keys.first.toString()) {
       var results = nav(row, description_shelf);
       title = nav(results, ['header', 'runs', 0, 'text']);
-      contents = nav(results, description);
+      contents.addAll(nav(results, description) ?? []);
     } else {
       var results = row.values.first;
-      if (!results.containsKey('contents')) {
+      if (results is! Map || !results.containsKey('contents')) {
         continue;
       }
       title = nav(results, carousel_title + ['text']);
@@ -162,31 +163,41 @@ List<Map<String, dynamic>> parseMixedContent(List<dynamic> rows) {
       for (var result in results['contents']) {
         var data = nav(result, [mtrir]);
         dynamic content;
-        if (data != null) {
-          var pageType = nav(data, n_title + navigation_browse + page_type,
-              noneIfAbsent: true, funName: "mixed1");
-          if (pageType == null) {
-            if (nav(data, navigation_watch_playlist_id) != null) {
-              //  content = parseWatchPlaylistHome(data);
-            } else {
-              content = parseSong(data);
+        try {
+          if (data != null) {
+            var pageType = nav(data, n_title + navigation_browse + page_type,
+                noneIfAbsent: true, funName: "mixed1");
+            if (pageType == null) {
+              if (nav(data, navigation_watch_playlist_id) != null) {
+                //  content = parseWatchPlaylistHome(data);
+              } else {
+                content = parseSong(data);
+              }
+            } else if (pageType == "MUSIC_PAGE_TYPE_ALBUM") {
+              content = parseAlbum(data, reqAlbumObj: false);
+            } else if (pageType == "MUSIC_PAGE_TYPE_ARTIST") {
+              content = parseRelatedArtist(data);
+            } else if (pageType == "MUSIC_PAGE_TYPE_PLAYLIST") {
+              content = parsePlaylist(data);
             }
-          } else if (pageType == "MUSIC_PAGE_TYPE_ALBUM") {
-            content = parseAlbum(data, reqAlbumObj: false);
-          } else if (pageType == "MUSIC_PAGE_TYPE_ARTIST") {
-            content = parseRelatedArtist(data);
-          } else if (pageType == "MUSIC_PAGE_TYPE_PLAYLIST") {
-            content = parsePlaylist(data);
+          } else {
+            data = nav(result, [mrlir]);
+            if (data is Map<String, dynamic>) {
+              content = parseSongFlat(data);
+            }
           }
-        } else {
-          data = nav(result, [mrlir]);
-          content = parseSongFlat(data);
+        } catch (_) {
+          content = null;
         }
 
-        contents.add(content);
+        if (content != null) {
+          contents.add(content);
+        }
       }
 
-      items.add({'title': title, 'contents': contents});
+      if (contents.isNotEmpty) {
+        items.add({'title': title, 'contents': contents});
+      }
     }
   }
   return items;
@@ -1127,13 +1138,16 @@ dynamic parseContentList(results, Function parseFunc) {
 
 Map<String, dynamic> parseChartsItem(dynamic result) {
   final contentList = nav(result, ['musicCarouselShelfRenderer', 'contents']);
-  final String category = nav(result, [
+  final String? category = nav(result, [
     'musicCarouselShelfRenderer',
     'header',
     'musicCarouselShelfBasicHeaderRenderer',
     'title',
     ...run_text
   ]);
+  if (category == null || contentList is! List) {
+    return {};
+  }
   if (category.contains('videos')) {
     final videoList = contentList
         .map((video) => parseVideo(video['musicTwoRowItemRenderer']))

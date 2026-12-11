@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:hive_flutter/hive_flutter.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:terminate_restart/terminate_restart.dart';
 
 import '/ui/screens/Search/search_screen_controller.dart';
@@ -23,10 +22,13 @@ import 'ui/screens/Library/library_controller.dart';
 import 'utils/system_tray.dart';
 import 'utils/update_check_flag_file.dart';
 import '/services/update_service.dart';
+import '/services/smart_audio_cache_manager.dart';
+import '/services/n_param_decoder.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   UpdateService.cleanOldUpdateFiles();
+  NParamDecoder.warmup();
   await initHive();
   _setAppInitPrefs();
   startApplicationServices();
@@ -110,6 +112,8 @@ initHive() async {
   await Hive.openBox("SongDownloads");
   await Hive.openBox('SongsUrlCache');
   await Hive.openBox("AppPrefs");
+  await Hive.openBox(SmartAudioCacheManager.boxName);
+  await SmartAudioCacheManager().init();
 }
 
 void _setAppInitPrefs() {
@@ -117,15 +121,22 @@ void _setAppInitPrefs() {
   if (appPrefs.isEmpty) {
     appPrefs.putAll({
       'themeModeType': 0,
-      "cacheSongs": false,
+      "cacheSongs": true,
       "skipSilenceEnabled": false,
       'streamingQuality': 1,
       'themePrimaryColor': 4278199603,
       'discoverContentType': "BOLI",
       'newVersionVisibility': updateCheckFlag,
-      "cacheHomeScreenData": true
+      "cacheHomeScreenData": true,
     });
   } else {
+    if (!appPrefs.containsKey("cacheSongs")) {
+      appPrefs.put("cacheSongs", true);
+    }
+    // Migrate legacy 1500MB cap so dynamic 3GB quota can apply when storage allows
+    if (appPrefs.get("maxCacheSizeMb") == 1500) {
+      appPrefs.delete("maxCacheSizeMb");
+    }
     // For users updating to v2.1.0, update default discover content if still on old default QP
     if (appPrefs.get('discoverContentType') == "QP") {
       appPrefs.put('discoverContentType', "BOLI");
@@ -138,6 +149,9 @@ class LifecycleHandler extends WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) async {
     if (state == AppLifecycleState.resumed) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      if (Get.isRegistered<SettingsScreenController>()) {
+        Get.find<SettingsScreenController>().refreshBatteryOptimizationStatus();
+      }
     } else if (state == AppLifecycleState.detached) {
       await Get.find<AudioHandler>().customAction("saveSession");
     }

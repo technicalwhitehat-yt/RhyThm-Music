@@ -13,6 +13,7 @@ import '/models/quick_picks.dart';
 import '/services/music_service.dart';
 import '../Settings/settings_screen_controller.dart';
 import '/ui/widgets/new_version_dialog.dart';
+import '/ui/widgets/battery_optimization_dialog.dart';
 import '/services/update_service.dart';
 import '/services/permission_service.dart';
 import '/services/app_storage_service.dart';
@@ -42,6 +43,26 @@ class HomeScreenController extends GetxController {
   void onReady() {
     super.onReady();
     _checkExternalFoldersSilent();
+    _promptBatteryOptimizationIfNeeded();
+  }
+
+  Future<void> _promptBatteryOptimizationIfNeeded() async {
+    if (!GetPlatform.isAndroid) return;
+    try {
+      final isIgnored = await PermissionService.isBatteryOptimizationIgnored();
+      if (!isIgnored) {
+        // Wait 1.6s so splash overlay fade-out completes before showing popup
+        await Future.delayed(const Duration(milliseconds: 1600));
+        final stillNotIgnored =
+            !(await PermissionService.isBatteryOptimizationIgnored());
+        if (stillNotIgnored && Get.context != null && !(Get.isDialogOpen ?? false)) {
+          await Get.dialog(
+            const BatteryOptimizationDialog(),
+            barrierDismissible: true,
+          );
+        }
+      }
+    } catch (_) {}
   }
 
   Future<void> _checkExternalFoldersSilent() async {
@@ -77,110 +98,183 @@ class HomeScreenController extends GetxController {
   }
 
   Future<bool> loadContentFromDb() async {
-    final homeScreenData = await Hive.openBox("homeScreenData");
-    if (homeScreenData.keys.isNotEmpty) {
-      final String quickPicksType = homeScreenData.get("quickPicksType");
-      final List quickPicksData = homeScreenData.get("quickPicks");
-      final List middleContentData = homeScreenData.get("middleContent") ?? [];
-      final List fixedContentData = homeScreenData.get("fixedContent") ?? [];
-      quickPicks.value = QuickPicks(
-          quickPicksData.map((e) => MediaItemBuilder.fromJson(e)).toList(),
-          title: quickPicksType);
-      middleContent.value = middleContentData
-          .map((e) => e["type"] == "Album Content"
-              ? AlbumContent.fromJson(e)
-              : PlaylistContent.fromJson(e))
-          .toList();
-      fixedContent.value = fixedContentData
-          .map((e) => e["type"] == "Album Content"
-              ? AlbumContent.fromJson(e)
-              : PlaylistContent.fromJson(e))
-          .toList();
-      isContentFetched.value = true;
-      printINFO("Loaded from offline db");
-      return true;
-    } else {
-      return false;
+    try {
+      final homeScreenData = await Hive.openBox("homeScreenData");
+      if (homeScreenData.keys.isNotEmpty) {
+        final String quickPicksType =
+            homeScreenData.get("quickPicksType") ?? "Quick picks";
+        final List? quickPicksData = homeScreenData.get("quickPicks");
+        if (quickPicksData == null || quickPicksData.isEmpty) {
+          return false;
+        }
+        final List middleContentData =
+            homeScreenData.get("middleContent") ?? [];
+        final List fixedContentData = homeScreenData.get("fixedContent") ?? [];
+        quickPicks.value = QuickPicks(
+            quickPicksData.map((e) => MediaItemBuilder.fromJson(e)).toList(),
+            title: quickPicksType);
+        middleContent.value = middleContentData
+            .map((e) => e["type"] == "Album Content"
+                ? AlbumContent.fromJson(e)
+                : PlaylistContent.fromJson(e))
+            .toList();
+        fixedContent.value = fixedContentData
+            .map((e) => e["type"] == "Album Content"
+                ? AlbumContent.fromJson(e)
+                : PlaylistContent.fromJson(e))
+            .toList();
+        isContentFetched.value = true;
+        printINFO("Loaded from offline db");
+        return true;
+      }
+    } catch (e) {
+      printERROR("Failed to load cached home data: $e");
     }
+    return false;
+  }
+
+  QuickPicks? _extractQuickPicksSection(
+    List<dynamic> sections, {
+    List<String> preferredTitles = const ["quick picks", "song mixes"],
+  }) {
+    int matchIndex = sections.indexWhere((element) {
+      if (element is! Map) return false;
+      final title = element['title']?.toString().trim().toLowerCase() ?? "";
+      final contents = element['contents'];
+      return preferredTitles.contains(title) &&
+          contents is List &&
+          contents.whereType<MediaItem>().isNotEmpty;
+    });
+
+    if (matchIndex == -1) {
+      matchIndex = sections.indexWhere((element) {
+        if (element is! Map) return false;
+        final contents = element['contents'];
+        return contents is List && contents.whereType<MediaItem>().isNotEmpty;
+      });
+    }
+
+    if (matchIndex == -1) return null;
+
+    final section = sections.removeAt(matchIndex) as Map;
+    final songs = (section["contents"] as List).whereType<MediaItem>().toList();
+    if (songs.isEmpty) return null;
+
+    final title = section["title"]?.toString().trim();
+    return QuickPicks(
+      songs,
+      title: (title != null && title.isNotEmpty) ? title : "Quick picks",
+    );
+  }
+
+  QuickPicks? _extractChartQuickPicks(
+    List<dynamic> charts,
+    List<dynamic> middleContentTemp, {
+    required String contentType,
+  }) {
+    final preferred = contentType == "TR" ? "trending" : "video";
+    QuickPicks? picked = _extractQuickPicksSection(
+      charts,
+      preferredTitles: [preferred],
+    );
+    middleContentTemp.addAll(charts);
+    return picked;
   }
 
   Future<void> loadContentFromNetwork({bool silent = false}) async {
     final box = Hive.box("AppPrefs");
-    String contentType = box.get("discoverContentType") ?? "BOLI";
+    final String contentType = box.get("discoverContentType") ?? "BOLI";
 
     networkError.value = false;
     try {
-      List middleContentTemp = [];
-      final homeContentListMap = await _musicServices.getHome(
-          limit:
-              Get.find<SettingsScreenController>().noOfHomeScreenContent.value);
-      if (contentType == "TR") {
-        final index = homeContentListMap
-            .indexWhere((element) => element['title'] == "Trending");
-        if (index != -1 && index != 0) {
-          quickPicks.value = QuickPicks(
-              List<MediaItem>.from(homeContentListMap[index]["contents"]),
-              title: "Trending");
-        } else if (index == -1) {
-          List charts = await _musicServices.getCharts();
-          final con =
-              charts.length == 4 ? charts.removeAt(3) : charts.removeAt(2);
-          quickPicks.value = QuickPicks(List<MediaItem>.from(con["contents"]),
-              title: con['title']);
-          middleContentTemp.addAll(charts);
+      final List middleContentTemp = [];
+      final limit =
+          Get.find<SettingsScreenController>().noOfHomeScreenContent.value;
+      final homeFuture = _musicServices.getHome(limit: limit);
+
+      Future<dynamic>? relatedFuture;
+      if (contentType == "BOLI") {
+        final songId = box.get("recentSongId");
+        if (songId != null) {
+          relatedFuture = _musicServices
+              .getContentRelatedToSong(songId, getContentHlCode())
+              .catchError((e) {
+            printERROR(
+                "Seems Based on last interaction content currently not available!");
+            return <dynamic>[];
+          });
         }
-      } else if (contentType == "TMV") {
-        final index = homeContentListMap
-            .indexWhere((element) => element['title'] == "Top music videos");
-        if (index != -1 && index != 0) {
-          final con = homeContentListMap.removeAt(index);
-          quickPicks.value = QuickPicks(List<MediaItem>.from(con["contents"]),
-              title: con["title"]);
-        } else if (index == -1) {
-          List charts = await _musicServices.getCharts();
-          quickPicks.value = QuickPicks(
-              List<MediaItem>.from(charts[0]["contents"]),
-              title: charts[0]["title"]);
-          middleContentTemp.addAll(charts.sublist(1));
-        }
-      } else if (contentType == "BOLI") {
-        try {
-          final songId = box.get("recentSongId");
-          if (songId != null) {
-            final rel = (await _musicServices.getContentRelatedToSong(
-                songId, getContentHlCode()));
-            final con = rel.removeAt(0);
-            quickPicks.value =
-                QuickPicks(List<MediaItem>.from(con["contents"]));
-            middleContentTemp.addAll(rel);
+      }
+
+      final List<dynamic> homeContentListMap =
+          List<dynamic>.from(await homeFuture);
+
+      QuickPicks? nextQuickPicks;
+
+      if (contentType == "TR" || contentType == "TMV") {
+        final preferred = contentType == "TR" ? "trending" : "top music videos";
+        nextQuickPicks = _extractQuickPicksSection(
+          homeContentListMap,
+          preferredTitles: [preferred],
+        );
+        if (nextQuickPicks == null) {
+          try {
+            final charts = List<dynamic>.from(await _musicServices.getCharts());
+            nextQuickPicks = _extractChartQuickPicks(
+              charts,
+              middleContentTemp,
+              contentType: contentType,
+            );
+          } catch (e) {
+            printERROR("Failed to load charts for $contentType: $e");
           }
-        } catch (e) {
-          printERROR("Seems Based on last interaction content currently not available!");
+        }
+      } else if (contentType == "BOLI" && relatedFuture != null) {
+        final relRaw = await relatedFuture;
+        if (relRaw is List && relRaw.isNotEmpty) {
+          final rel = List<dynamic>.from(relRaw);
+          nextQuickPicks = _extractQuickPicksSection(rel);
+          middleContentTemp.addAll(rel);
         }
       }
 
-      if (quickPicks.value.songList.isEmpty) {
-        final index = homeContentListMap
-            .indexWhere((element) => element['title'] == "Quick picks");
-        final con = homeContentListMap.removeAt(index);
-        quickPicks.value = QuickPicks(List<MediaItem>.from(con["contents"]),
-            title: "Quick picks");
+      nextQuickPicks ??= _extractQuickPicksSection(homeContentListMap);
+
+      final parsedMiddle = _setContentList(middleContentTemp);
+      final parsedFixed = _setContentList(homeContentListMap);
+
+      if (nextQuickPicks == null &&
+          parsedMiddle.isEmpty &&
+          parsedFixed.isEmpty) {
+        if (!silent && !isContentFetched.value) {
+          networkError.value = true;
+        }
+        return;
       }
 
-      middleContent.value = _setContentList(middleContentTemp);
-      fixedContent.value = _setContentList(homeContentListMap);
+      if (nextQuickPicks != null) {
+        quickPicks.value = nextQuickPicks;
+      }
+      middleContent.value = parsedMiddle;
+      fixedContent.value = parsedFixed;
 
       isContentFetched.value = true;
 
       // set home content last update time
-      cachedHomeScreenData(updateAll: true);
+      await cachedHomeScreenData(updateAll: true);
       await Hive.box("AppPrefs")
           .put("homeScreenDataTime", DateTime.now().millisecondsSinceEpoch);
-      // ignore: unused_catch_stack
-    } on NetworkError catch (r, e) {
+    } on NetworkError catch (r) {
       printERROR("Home Content not loaded due to ${r.message}");
       await Future.delayed(const Duration(seconds: 1));
-      networkError.value = !silent;
+      if (!silent && !isContentFetched.value) {
+        networkError.value = true;
+      }
+    } catch (e, st) {
+      printERROR("Home Content failed to load: $e\n$st");
+      if (!silent && !isContentFetched.value) {
+        networkError.value = true;
+      }
     }
   }
 
@@ -189,20 +283,21 @@ class HomeScreenController extends GetxController {
   ) {
     List contentTemp = [];
     for (var content in contents) {
-      if ((content["contents"][0]).runtimeType == Playlist) {
-        final tmp = PlaylistContent(
-            playlistList: (content["contents"]).whereType<Playlist>().toList(),
-            title: content["title"]);
-        if (tmp.playlistList.length >= 2) {
-          contentTemp.add(tmp);
-        }
-      } else if ((content["contents"][0]).runtimeType == Album) {
-        final tmp = AlbumContent(
-            albumList: (content["contents"]).whereType<Album>().toList(),
-            title: content["title"]);
-        if (tmp.albumList.length >= 2) {
-          contentTemp.add(tmp);
-        }
+      if (content is! Map) continue;
+      final items = content["contents"];
+      if (items is! List || items.isEmpty) continue;
+
+      final playlists = items.whereType<Playlist>().toList();
+      if (playlists.length >= 2) {
+        contentTemp.add(PlaylistContent(
+            playlistList: playlists, title: content["title"]));
+        continue;
+      }
+
+      final albums = items.whereType<Album>().toList();
+      if (albums.length >= 2) {
+        contentTemp
+            .add(AlbumContent(albumList: albums, title: content["title"]));
       }
     }
     return contentTemp;
@@ -211,39 +306,39 @@ class HomeScreenController extends GetxController {
   Future<void> changeDiscoverContent(dynamic val, {String? songId}) async {
     QuickPicks? quickPicks_;
     if (val == 'QP') {
-      final homeContentListMap = await _musicServices.getHome(limit: 3);
-      quickPicks_ = QuickPicks(
-          List<MediaItem>.from(homeContentListMap[0]["contents"]),
-          title: homeContentListMap[0]["title"]);
+      final homeContentListMap =
+          List<dynamic>.from(await _musicServices.getHome(limit: 3));
+      quickPicks_ = _extractQuickPicksSection(homeContentListMap);
     } else if (val == "TMV" || val == 'TR') {
       try {
-        final charts = await _musicServices.getCharts();
-        final index = val == "TMV"
-            ? 0
-            : charts.length == 4
-                ? 3
-                : 2;
-        quickPicks_ = QuickPicks(
-            List<MediaItem>.from(charts[index]["contents"]),
-            title: charts[index]["title"]);
+        final charts = List<dynamic>.from(await _musicServices.getCharts());
+        quickPicks_ = _extractChartQuickPicks(
+          charts,
+          [],
+          contentType: val,
+        );
       } catch (e) {
         printERROR(
             "Seems ${val == "TMV" ? "Top music videos" : "Trending songs"} currently not available!");
+      }
+      if (quickPicks_ == null) {
+        final homeContentListMap =
+            List<dynamic>.from(await _musicServices.getHome(limit: 3));
+        quickPicks_ = _extractQuickPicksSection(homeContentListMap);
       }
     } else {
       songId ??= Hive.box("AppPrefs").get("recentSongId");
       if (songId != null) {
         try {
-          final value = await _musicServices.getContentRelatedToSong(
+          final relRaw = await _musicServices.getContentRelatedToSong(
               songId, getContentHlCode());
-          middleContent.value = _setContentList(value);
-          if (value.isNotEmpty &&
-              value[0]["contents"] is List &&
-              (value[0]["contents"] as List).isNotEmpty) {
-            quickPicks_ =
-                QuickPicks(List<MediaItem>.from(value[0]["contents"]),
-                    title: value[0]["title"]);
-            Hive.box("AppPrefs").put("recentSongId", songId);
+          if (relRaw is List && relRaw.isNotEmpty) {
+            final value = List<dynamic>.from(relRaw);
+            quickPicks_ = _extractQuickPicksSection(value);
+            middleContent.value = _setContentList(value);
+            if (quickPicks_ != null) {
+              Hive.box("AppPrefs").put("recentSongId", songId);
+            }
           }
         } catch (e) {
           printERROR("changeDiscoverContent BOLI error: $e");
@@ -255,7 +350,7 @@ class HomeScreenController extends GetxController {
     quickPicks.value = quickPicks_;
 
     // set home content last update time
-    cachedHomeScreenData(updateQuickPicksNMiddleContent: true);
+    await cachedHomeScreenData(updateQuickPicksNMiddleContent: true);
     await Hive.box("AppPrefs")
         .put("homeScreenDataTime", DateTime.now().millisecondsSinceEpoch);
   }
@@ -337,7 +432,9 @@ class HomeScreenController extends GetxController {
       return;
     }
 
-    final homeScreenData = Hive.box("homeScreenData");
+    final homeScreenData = Hive.isBoxOpen("homeScreenData")
+        ? Hive.box("homeScreenData")
+        : await Hive.openBox("homeScreenData");
 
     if (updateQuickPicksNMiddleContent) {
       await homeScreenData.putAll({

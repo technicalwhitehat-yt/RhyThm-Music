@@ -330,6 +330,20 @@ class SettingsScreen extends StatelessWidget {
                                     size: SanckBarSize.BIG)));
                       },
                     ),
+                    ListTile(
+                      contentPadding: const EdgeInsets.only(left: 5, right: 10),
+                      title: const Text("Clear Song Cache"),
+                      subtitle: Text(
+                        "Remove temporary cached audio files to free up disk space.",
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                      onTap: () {
+                        settingsController.clearAudioCache().then((value) =>
+                            ScaffoldMessenger.of(Get.context!).showSnackBar(
+                                snackbar(Get.context!, "Song cache cleared successfully",
+                                    size: SanckBarSize.MEDIUM)));
+                      },
+                    ),
                   ]),
               CustomExpansionTile(
                 title: "music&Playback".tr,

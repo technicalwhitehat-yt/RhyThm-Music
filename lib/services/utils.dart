@@ -77,8 +77,11 @@ bool isExpired({String? url, int? epoch}) {
     }
   }
 
+  // FIX: YouTube URLs live ~6 hours. Only reject if expiring in next 5 min.
+  // Previous value of 1800 (30 min) caused 90% of valid URLs to be re-fetched
+  // unnecessarily, which caused API rate limits after 25+ songs.
   if (epoch != null &&
-      DateTime.now().millisecondsSinceEpoch ~/ 1000 + 1800 < epoch) {
+      DateTime.now().millisecondsSinceEpoch ~/ 1000 + 300 < epoch) {
     return false;
   }
   return true;

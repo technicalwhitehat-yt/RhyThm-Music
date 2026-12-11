@@ -1,8 +1,5 @@
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:math';
-
-import 'package:flutter/services.dart';
 
 
 import 'package:hive/hive.dart';
@@ -19,6 +16,10 @@ import '../models/playlist.dart';
 import '/services/equalizer.dart';
 import '/services/stream_service.dart';
 import '/services/stream_proxy.dart';
+import 'dart:async';
+import 'playback_tracker.dart';
+import 'playback_preloader.dart';
+import 'audio_chunk_preloader.dart';
 import '/models/hm_streaming_data.dart';
 import '/ui/player/player_controller.dart';
 import '../ui/screens/Home/home_screen_controller.dart';
@@ -30,6 +31,8 @@ import '/services/utils.dart';
 import '../ui/screens/Settings/settings_screen_controller.dart';
 import '/services/app_storage_service.dart';
 import '../ui/screens/Library/library_controller.dart';
+import '/services/smart_audio_cache_manager.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 // ignore: unused_import, implementation_imports, depend_on_referenced_packages
 import "package:media_kit/src/player/platform_player.dart" show MPVLogLevel;
 
@@ -54,7 +57,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
   // ignore: prefer_typing_uninitialized_variables
   dynamic currentIndex;
   int currentShuffleIndex = 0;
-  late String? currentSongUrl;
+  String? currentSongUrl;
   bool isPlayingUsingLockCachingSource = false;
   bool loopModeEnabled = false;
   bool queueLoopModeEnabled = false;
@@ -66,6 +69,28 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
   // list of shuffled queue songs ids
   List<String> shuffledQueue = [];
+
+  // Next-track preloading and seek debounce state (Ultra-responsive fast prefetch)
+  static const Duration normalDebounceDuration = Duration(milliseconds: 1000);
+  static const Duration postSeekDebounceDuration = Duration(milliseconds: 800);
+  final PlaybackPreloadScheduler _preloadScheduler = PlaybackPreloadScheduler(
+    normalDebounceDuration: normalDebounceDuration,
+    postSeekDebounceDuration: postSeekDebounceDuration,
+  );
+  Timer? _stablePlaybackTimer;
+  Timer? _backgroundCacheTimer;
+  int _preloadRequestSeq = 0;
+  final Set<String> _inFlightPreloads = {};
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
+  List<ConnectivityResult> _lastConnectivity = [ConnectivityResult.none];
+  bool _wasPlayingBeforeNetworkInterruption = false;
+  Duration _positionBeforeNetworkInterruption = Duration.zero;
+  int? _activeRecoverySeq;
+  String? _activeRecoverySongId;
+  String? _cachedRuleTriggeredForSongId;
+  bool _isTransitioningTrack = false;
+
+  bool get _isSeekInProgress => _preloadScheduler.isSeekInProgress;
 
   final _playList =
       ConcatenatingAudioSource(children: [], useLazyPreparation: false);
@@ -89,12 +114,14 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
     _player = AudioPlayer(
         audioLoadConfiguration: const AudioLoadConfiguration(
             androidLoadControl: AndroidLoadControl(
-      minBufferDuration: Duration(seconds: 2),
-      maxBufferDuration: Duration(seconds: 50),
-      bufferForPlaybackDuration: Duration(milliseconds: 100),
-      bufferForPlaybackAfterRebufferDuration: Duration(milliseconds: 500),
+      minBufferDuration: Duration(milliseconds: 2500),
+      maxBufferDuration: Duration(milliseconds: 20000),
+      bufferForPlaybackDuration: Duration(milliseconds: 500),
+      bufferForPlaybackAfterRebufferDuration: Duration(milliseconds: 1500),
     )));
+    _listenToConnectivityChanges();
     if (!GetPlatform.isDesktop) {
+      StreamProxy.onSongCached = _onCurrentSongFullyCached;
       StreamProxy.ensureStarted();
     }
     _createCacheDir();
@@ -143,6 +170,26 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
   void _notifyAudioHandlerAboutPlaybackEvents() {
     _player.playbackEventStream.listen((PlaybackEvent event) {
       final playing = _player.playing;
+      if (_player.processingState == ProcessingState.ready) {
+        PlaybackTracker.recordPlayerReady();
+      }
+      if (playing) {
+        PlaybackTracker.recordPlayerPlaying();
+      }
+
+      // Playback non-interference: cancel prefetch on buffering/pause, schedule stable timer on ready+playing
+      if (_player.processingState == ProcessingState.buffering) {
+        final currentSongId = (currentIndex != null && currentIndex >= 0 && currentIndex < queue.value.length)
+            ? queue.value[currentIndex].id
+            : 'unknown';
+        traceLog('[Preload] Buffering interference detected on "$currentSongId". Cancelling prefetch and deferring scheduling to prioritize active playback bandwidth.');
+        _preloadScheduler.onBufferingOrPause(cancelTimer: () => _stablePlaybackTimer?.cancel());
+        AudioChunkPreloader.cancelActivePrefetch(reason: 'playback buffering');
+      } else if (playing && _player.processingState == ProcessingState.ready && !isSongLoading) {
+        _scheduleStablePlaybackPreload();
+      } else if (!playing) {
+        _preloadScheduler.onBufferingOrPause(cancelTimer: () => _stablePlaybackTimer?.cancel());
+      }
       playbackState.add(playbackState.value.copyWith(
         controls: [
           MediaControl.skipToPrevious,
@@ -179,32 +226,332 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
       //print("set ${playbackState.value.queueIndex},${event.currentIndex}");
     }, onError: (Object e, StackTrace st) async {
+      if (_isTransitioningTrack || isSongLoading) {
+        printINFO('[AudioHandler] Ignoring stale player error during track transition: $e');
+        return;
+      }
       printERROR('An error occurred in player: $e');
       if (e is PlayerException) {
         printERROR('PlayerException code: ${e.code}, message: ${e.message}');
       }
       isSongLoading = false;
+      await _handlePlaybackError(e);
+    });
+  }
+
+  void _listenToConnectivityChanges() {
+    try {
+      _connectivitySubscription = Connectivity().onConnectivityChanged.listen((results) async {
+        final wasConnected = _lastConnectivity.any((r) => r != ConnectivityResult.none);
+        final isConnected = results.any((r) => r != ConnectivityResult.none);
+        final changedType = wasConnected && isConnected && (_lastConnectivity.toString() != results.toString());
+        _lastConnectivity = results;
+
+        printINFO('[Network] Connectivity changed to $results (wasConnected: $wasConnected, isConnected: $isConnected, changedType: $changedType)');
+
+        if (changedType || (!wasConnected && isConnected)) {
+          // Network interface switched (e.g., Wi-Fi -> Mobile Data or vice versa) OR network restored!
+          await _onNetworkInterfaceChanged();
+        }
+      });
+    } catch (e) {
+      printERROR('[Network] Could not listen to connectivity changes: $e');
+    }
+  }
+
+  Future<void> _onNetworkInterfaceChanged() async {
+    final currentSong = mediaItem.value;
+    if (currentSong == null) return;
+    final rawUrl = (currentSong.extras?['url'] ?? '') as String;
+    // Local playback doesn't depend on network
+    if (rawUrl.isEmpty || rawUrl.startsWith('file://')) return;
+
+    // Check if player was interrupted by network loss or currently attempting to play
+    if (_wasPlayingBeforeNetworkInterruption ||
+        _player.playing ||
+        _player.processingState == ProcessingState.buffering ||
+        isSongLoading) {
+      final int capturedSeq = _playRequestSeq;
+      final String targetSongId = currentSong.id;
+      if (_activeRecoverySeq == capturedSeq &&
+          _activeRecoverySongId == targetSongId) {
+        return;
+      }
+      printINFO('[Network] Network interface switched or restored. Seamlessly reconnecting "${currentSong.title}"...');
+      final resumePos = _positionBeforeNetworkInterruption > Duration.zero
+          ? _positionBeforeNetworkInterruption
+          : _player.position;
+      _wasPlayingBeforeNetworkInterruption = false;
+      _positionBeforeNetworkInterruption = Duration.zero;
+      _activeRecoverySeq = capturedSeq;
+      _activeRecoverySongId = targetSongId;
+
+      try {
+        // Wait 1200ms for mobile data / Wi-Fi routing tables and DNS to settle
+        await Future.delayed(const Duration(milliseconds: 1200));
+        if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+          return;
+        }
+
+        // Clear cached URL because YouTube URLs are IP-bound
+        if (Hive.isBoxOpen('SongsUrlCache')) {
+          await Hive.box('SongsUrlCache').delete(targetSongId);
+        }
+
+        final streamInfo = await checkNGetUrl(targetSongId, generateNewUrl: true);
+        if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+          return;
+        }
+        if (streamInfo.playable && streamInfo.audio != null) {
+          final audioObj = streamInfo.audio!;
+          final latestItem = mediaItem.value;
+          if (latestItem == null || latestItem.id != targetSongId) return;
+          latestItem.extras!['url'] = audioObj.url;
+          latestItem.extras!['size'] = audioObj.size;
+          latestItem.extras!['codec'] = audioObj.audioCodec.toString();
+          currentSongUrl = audioObj.url;
+          if (!GetPlatform.isDesktop && !StreamProxy.isRunning) {
+            await StreamProxy.ensureStarted();
+          }
+          await _player
+              .setAudioSource(_createAudioSource(latestItem))
+              .timeout(const Duration(seconds: 12));
+          if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+            return;
+          }
+          if (resumePos > Duration.zero) {
+            await _player.seek(resumePos);
+          }
+          await _player.play();
+          printINFO('[Network] Reconnected successfully at ${resumePos.inSeconds}s!');
+        }
+      } catch (e) {
+        printERROR('[Network] Reconnection error on network switch: $e');
+      } finally {
+        if (_activeRecoverySeq == capturedSeq &&
+            _activeRecoverySongId == targetSongId) {
+          _activeRecoverySeq = null;
+          _activeRecoverySongId = null;
+        }
+      }
+    }
+  }
+
+  int _songPlaybackRetryCount = 0;
+  String? _lastFailedSongId;
+
+  Future<void> _handlePlaybackError(Object error) async {
+    final currentSong = mediaItem.value;
+    if (currentSong == null) {
+      isSongLoading = false;
       playbackState.add(playbackState.value.copyWith(
         processingState: AudioProcessingState.idle,
         playing: false,
       ));
-    });
+      return;
+    }
+
+    final int capturedSeq = _playRequestSeq;
+    final String targetSongId = currentSong.id;
+
+    // Prevent concurrent overlapping error recoveries for the exact same track request
+    if (_activeRecoverySeq == capturedSeq &&
+        _activeRecoverySongId == targetSongId) {
+      return;
+    }
+    _activeRecoverySeq = capturedSeq;
+    _activeRecoverySongId = targetSongId;
+
+    try {
+      // Check if device is offline
+      try {
+        final connResults = await Connectivity().checkConnectivity();
+        if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+          return;
+        }
+        final isOffline = connResults.every((r) => r == ConnectivityResult.none);
+        if (isOffline) {
+          printINFO('[AudioHandler] Offline detected on playback error for "${currentSong.title}". Pausing at ${_player.position.inSeconds}s (will resume when network restored).');
+          _wasPlayingBeforeNetworkInterruption = true;
+          _positionBeforeNetworkInterruption = _player.position;
+          isSongLoading = false;
+          playbackState.add(playbackState.value.copyWith(
+            processingState: AudioProcessingState.idle,
+            playing: false,
+          ));
+          Get.find<PlayerController>().notifyPlayError('Device is offline');
+          return; // DO NOT SKIP TO NEXT SONG WHEN OFFLINE!
+        }
+      } catch (_) {}
+
+      if (_lastFailedSongId != targetSongId) {
+        _lastFailedSongId = targetSongId;
+        _songPlaybackRetryCount = 0;
+      }
+
+      if (_songPlaybackRetryCount < 3) {
+        _songPlaybackRetryCount++;
+        printINFO('[AudioHandler] Playback error on "${currentSong.title}" ($error). Waiting 1.5s for recovery (attempt $_songPlaybackRetryCount/3)...');
+
+        await Future.delayed(const Duration(milliseconds: 1500));
+        if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+          return;
+        }
+
+        try {
+          if (Hive.isBoxOpen('SongsUrlCache')) {
+            await Hive.box('SongsUrlCache').delete(targetSongId);
+          }
+          final bool useAltClient = _songPlaybackRetryCount >= 2;
+          final streamInfo = await checkNGetUrl(
+            targetSongId,
+            generateNewUrl: true,
+            bypassPrimary: useAltClient,
+          );
+          if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+            return;
+          }
+          if (streamInfo.playable && streamInfo.audio != null) {
+            final lastPos = _player.position;
+            final latestItem = mediaItem.value;
+            if (latestItem == null || latestItem.id != targetSongId) return;
+            latestItem.extras!['url'] = streamInfo.audio!.url;
+            latestItem.extras!['size'] = streamInfo.audio!.size;
+            latestItem.extras!['codec'] = streamInfo.audio!.audioCodec.toString();
+            currentSongUrl = streamInfo.audio!.url;
+            final bool bypassProxy = _songPlaybackRetryCount >= 3;
+            if (!GetPlatform.isDesktop && !StreamProxy.isRunning) {
+              await StreamProxy.ensureStarted();
+            }
+            await _player
+                .setAudioSource(_createAudioSource(latestItem, bypassProxy: bypassProxy))
+                .timeout(const Duration(seconds: 12));
+            if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+              return;
+            }
+            if (lastPos > Duration.zero) {
+              await _player.seek(lastPos);
+            }
+            await _player.play();
+            _songPlaybackRetryCount = 0;
+            return;
+          }
+        } catch (recoveryErr) {
+          printERROR('[AudioHandler] Recovery attempt $_songPlaybackRetryCount failed: $recoveryErr');
+        }
+      }
+
+      if (capturedSeq != _playRequestSeq || mediaItem.value?.id != targetSongId) {
+        return;
+      }
+
+      printINFO('[AudioHandler] Recovery exhausted for "${currentSong.title}". Skipping to next track...');
+      isSongLoading = false;
+      playbackState.add(playbackState.value.copyWith(
+        processingState: AudioProcessingState.idle,
+        playing: false,
+      ));
+      skipToNext();
+    } finally {
+      if (_activeRecoverySeq == capturedSeq &&
+          _activeRecoverySongId == targetSongId) {
+        _activeRecoverySeq = null;
+        _activeRecoverySongId = null;
+      }
+    }
   }
 
   void _listenToPlaybackForNextSong() {
-    final playerDurationOffset = GetPlatform.isWindows
-        ? 200
-        : GetPlatform.isLinux
-            ? 700
-            : 0;
-    _player.positionStream.listen((value) async {
-      if (_player.duration != null && _player.duration!.inSeconds > 2) {
-        if (value.inMilliseconds >=
-            (_player.duration!.inMilliseconds - playerDurationOffset)) {
-          await _triggerNext();
-        }
+    bool hasTriggeredForCurrentSong = false;
+    String? lastTrackedSongId;
+
+    // Reset trigger guard ONLY when track ID actually changes (never on metadata/duration updates)
+    mediaItem.listen((item) {
+      if (item != null && item.id != lastTrackedSongId) {
+        lastTrackedSongId = item.id;
+        hasTriggeredForCurrentSong = false;
       }
     });
+
+    // Primary: Event-driven completion event directly from ExoPlayer
+    _player.processingStateStream.listen((state) async {
+      if (state == ProcessingState.completed &&
+          !hasTriggeredForCurrentSong &&
+          !isSongLoading) {
+        final dur = _player.duration;
+        final pos = _player.position;
+        // Premature stream drop guard: If duration is known and playback position has not reached near end,
+        // ExoPlayer hit EOF prematurely due to a severed network stream, NOT a legitimate song completion.
+        if (dur != null && dur.inSeconds > 5 && pos.inSeconds < (dur.inSeconds - 4)) {
+          printERROR('[AudioHandler] Premature stream EOF at ${pos.inSeconds}s / ${dur.inSeconds}s. Reconnecting current track instead of skipping.');
+          await _handlePlaybackError('Premature stream truncation at ${pos.inSeconds}s');
+          return;
+        }
+        hasTriggeredForCurrentSong = true;
+        await _triggerNext();
+      }
+    });
+
+    // Secondary fallback only needed on Desktop MediaKit backends
+    if (GetPlatform.isWindows || GetPlatform.isLinux) {
+      final playerDurationOffset = GetPlatform.isWindows ? 200 : 700;
+      _player.positionStream.listen((value) async {
+        if (!hasTriggeredForCurrentSong &&
+            !isSongLoading &&
+            _player.duration != null &&
+            _player.duration!.inSeconds > 2) {
+          if (value.inMilliseconds >=
+              (_player.duration!.inMilliseconds - playerDurationOffset)) {
+            hasTriggeredForCurrentSong = true;
+            await _triggerNext();
+          }
+        }
+      });
+    }
+  }
+
+  Future<void> _onCurrentSongFullyCached(String cachedSongId) async {
+    try {
+      final current = mediaItem.value;
+      if (current == null || current.id != cachedSongId) return;
+      if (!_player.playing || isSongLoading || _isSeekInProgress || loopModeEnabled) {
+        return;
+      }
+      if (_cachedRuleTriggeredForSongId == cachedSongId) return;
+      _cachedRuleTriggeredForSongId = cachedSongId;
+
+      printINFO('[GoldenRule] Current track "$cachedSongId" (${current.title}) is 100% cached. Running Golden Rules 2 & 3...');
+      // Golden Rule 2: Resolve next track URL + prefetch ONLY its starting chunk (256 KB)
+      await _preloadNextTrackAndChunk();
+      // Golden Rule 3: Resolve next-to-next track URL (metadata only, 0 audio bytes)
+      await _preFetchTrackUrlOnlyAtOffset(2);
+    } catch (e) {
+      printERROR('[GoldenRule] Error triggering next-song rules: $e');
+    }
+  }
+
+  Future<void> _preFetchTrackUrlOnlyAtOffset(int stepsAhead) async {
+    try {
+      if (!_player.playing || isSongLoading || loopModeEnabled) return;
+      final targetIdx = _peekSongIndexAtOffset(stepsAhead);
+      if (targetIdx == null || targetIdx < 0 || targetIdx >= queue.value.length) {
+        return;
+      }
+      final targetSong = queue.value[targetIdx];
+      final sId = targetSong.id;
+      if (sId.isEmpty || sId == 'none' || sId == 'null') return;
+
+      final cachedPath = await SmartAudioCacheManager().getCachedAudioPath(sId);
+      if (cachedPath != null) return;
+      if (Hive.isBoxOpen('SongDownloads') && Hive.box('SongDownloads').containsKey(sId)) {
+        return;
+      }
+
+      printINFO('[GoldenRule 3] Pre-fetching URL only for track +$stepsAhead: "${targetSong.title}" ($sId)...');
+      await checkNGetUrl(sId);
+    } catch (e) {
+      printERROR('[GoldenRule 3] Error resolving +$stepsAhead URL: $e');
+    }
   }
 
   Future<void> _triggerNext() async {
@@ -252,6 +599,9 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
       shuffledQueue.replaceRange(
           currentShuffleIndex, shuffledQueue.length, notPlayedshuffledQueue);
     }
+    if (_player.playing && !isSongLoading) {
+      _checkQueueAndSchedulePreload();
+    }
   }
 
   @override
@@ -269,22 +619,26 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
     // notify system
     final newQueue = queue.value..add(mediaItem);
     queue.add(newQueue);
+    if (_player.playing && !isSongLoading) {
+      _checkQueueAndSchedulePreload();
+    }
   }
 
-  AudioSource _createAudioSource(MediaItem mediaItem) {
+  AudioSource _createAudioSource(MediaItem mediaItem, {bool bypassProxy = false}) {
     final url = (mediaItem.extras?['url'] ?? '') as String;
     isPlayingUsingLockCachingSource = false;
     if (url.startsWith("http")) {
-      final totalSize = (mediaItem.extras?['size'] as int?) ?? 0;
-      final codec = (mediaItem.extras?['codec'] as String?) ?? 'mp4a';
-      final mimeType = codec.contains('opus') ? 'audio/webm' : 'audio/mp4';
-
-      if (StreamProxy.isRunning && !GetPlatform.isDesktop) {
+      if (!bypassProxy && StreamProxy.isRunning && !GetPlatform.isDesktop) {
+        final totalSize = (mediaItem.extras?['size'] as int?) ?? 0;
+        final codec = (mediaItem.extras?['codec'] as String?) ?? 'mp4a';
+        final mimeType = codec.contains('opus') ? 'audio/webm' : 'audio/mp4';
         final proxyUrl = StreamProxy.getProxyUrl(
           songId: mediaItem.id,
           originalUrl: url,
           totalSize: totalSize,
           mimeType: mimeType,
+          title: mediaItem.title,
+          artist: mediaItem.artist,
         );
         return AudioSource.uri(
           Uri.parse(proxyUrl),
@@ -293,11 +647,17 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
       }
       return AudioSource.uri(
         Uri.parse(url),
+        headers: {
+          'User-Agent': StreamProxy.resolveUserAgent(url),
+          'Accept-Encoding': 'identity',
+          'Accept': '*/*',
+        },
         tag: mediaItem,
       );
     } else {
-      return AudioSource.uri(
-        Uri.file(url.replaceFirst("file://", "")),
+      final cleanPath = url.replaceFirst("file://", "");
+      return AudioSource.file(
+        cleanPath,
         tag: mediaItem,
       );
     }
@@ -337,10 +697,46 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
 
   @override
-  Future<void> pause() => _player.pause();
+  Future<void> pause() {
+    _preloadScheduler.onBufferingOrPause(cancelTimer: () => _stablePlaybackTimer?.cancel());
+    AudioChunkPreloader.cancelActivePrefetch(reason: 'playback paused');
+    return _player.pause();
+  }
 
   @override
-  Future<void> seek(Duration position) => _player.seek(position);
+  Future<void> seek(Duration position) async {
+    final songId = (currentIndex != null && currentIndex >= 0 && currentIndex < queue.value.length)
+        ? queue.value[currentIndex].id
+        : 'unknown';
+    traceLog('[Seek] Seeking to ${position.inMilliseconds}ms in "$songId". Priority: active playback');
+    _preloadScheduler.onSeekStarted(cancelTimer: () => _stablePlaybackTimer?.cancel());
+    AudioChunkPreloader.cancelActivePrefetch(reason: 'seek initiated');
+    final sw = Stopwatch()..start();
+    try {
+      await _player.seek(position);
+      sw.stop();
+      traceLog('[Seek] Seek to ${position.inMilliseconds}ms completed in ${sw.elapsedMilliseconds}ms. Awaiting stable READY+PLAYING state...');
+    } catch (e) {
+      sw.stop();
+      traceLog('[Seek] Seek error after ${sw.elapsedMilliseconds}ms: $e');
+      rethrow;
+    } finally {
+      _scheduleCurrentSongBackgroundCache();
+      final nextIdx = _peekNextSongIndex();
+      final nextSongId = (nextIdx != null && nextIdx < queue.value.length)
+          ? queue.value[nextIdx].id
+          : null;
+      _preloadScheduler.onSeekCompleted(
+        isPlaying: _player.playing,
+        isReady: _player.processingState == ProcessingState.ready,
+        isSongLoading: isSongLoading,
+        nextSongId: nextSongId,
+        isTimerActive: _stablePlaybackTimer?.isActive ?? false,
+        cancelTimer: () => _stablePlaybackTimer?.cancel(),
+        scheduleTimer: (duration, targetSongId) => _startStableTimer(duration, targetSongId),
+      );
+    }
+  }
 
   @override
   Future<void> skipToQueueItem(int index) async {
@@ -369,6 +765,282 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
     }
   }
 
+  int? _peekNextSongIndex() {
+    return PlaybackPreloader.peekNextSongIndex(
+      queue: queue.value,
+      currentIndex: currentIndex,
+      shuffledQueue: shuffledQueue,
+      shuffleModeEnabled: shuffleModeEnabled,
+      currentShuffleIndex: currentShuffleIndex,
+      queueLoopModeEnabled: queueLoopModeEnabled,
+    );
+  }
+
+  int? _peekSongIndexAtOffset(int stepsAhead) {
+    if (stepsAhead <= 1) return _peekNextSongIndex();
+    final q = queue.value;
+    if (q.isEmpty || currentIndex == null) return null;
+    final int currIdx = currentIndex is int ? currentIndex : 0;
+    if (currIdx < 0 || currIdx >= q.length) return null;
+
+    if (shuffleModeEnabled) {
+      if (shuffledQueue.isEmpty) return null;
+      int targetShuffle = currentShuffleIndex + stepsAhead;
+      if (targetShuffle >= shuffledQueue.length) {
+        if (queueLoopModeEnabled && shuffledQueue.length > stepsAhead) {
+          targetShuffle = targetShuffle % shuffledQueue.length;
+        } else {
+          return null;
+        }
+      }
+      final targetId = shuffledQueue[targetShuffle];
+      final idx = q.indexWhere((item) => item.id == targetId);
+      return (idx != -1 && idx != currIdx) ? idx : null;
+    }
+
+    int target = currIdx + stepsAhead;
+    if (target < q.length) {
+      return target;
+    } else if (queueLoopModeEnabled && q.length > stepsAhead) {
+      return target % q.length;
+    }
+    return null;
+  }
+
+  void _checkQueueAndSchedulePreload() {
+    final nextIdx = _peekNextSongIndex();
+    final nextSongId = (nextIdx != null && nextIdx < queue.value.length)
+        ? queue.value[nextIdx].id
+        : 'none';
+    if (nextSongId != 'none') {
+      AudioChunkPreloader.clearIfNot(nextSongId);
+    } else {
+      AudioChunkPreloader.clear();
+    }
+    _scheduleStablePlaybackPreload();
+  }
+
+  void _scheduleStablePlaybackPreload() {
+    if (_isSeekInProgress) {
+      traceLog('[Preload] Postponed scheduling: Seek is currently in-flight');
+      return;
+    }
+
+    final nextIdx = _peekNextSongIndex();
+    final nextSongId = (nextIdx != null && nextIdx < queue.value.length)
+        ? queue.value[nextIdx].id
+        : 'none';
+
+    _preloadScheduler.schedule(
+      nextSongId: nextSongId,
+      isTimerActive: _stablePlaybackTimer?.isActive ?? false,
+      cancelTimer: () => _stablePlaybackTimer?.cancel(),
+      scheduleTimer: (duration, targetSongId) => _startStableTimer(duration, targetSongId),
+    );
+  }
+
+  void _startStableTimer(Duration debounceDuration, String targetSongId) {
+    final debounceType = debounceDuration == postSeekDebounceDuration
+        ? 'post-seek'
+        : 'normal';
+    traceLog('[Preload] Scheduling $debounceType debounce (target: "$targetSongId")...');
+
+    _stablePlaybackTimer = Timer(debounceDuration, () {
+      _preloadScheduler.onTimerFired();
+      if (_player.playing &&
+          _player.processingState == ProcessingState.ready &&
+          !isSongLoading &&
+          !_isSeekInProgress) {
+        // Golden Rule 1 first: cache current song completely before next-track prefetch
+        _scheduleCurrentSongBackgroundCache();
+      } else {
+        traceLog('[Preload] Timer fired but player is not in stable playing state (playing: ${_player.playing}, state: ${_player.processingState}, loading: $isSongLoading, seeking: $_isSeekInProgress)');
+      }
+    });
+  }
+
+  void _scheduleCurrentSongBackgroundCache() {
+    _backgroundCacheTimer?.cancel();
+    // Wait 3.5s after steady playback so initial ExoPlayer buffer gets 100% priority
+    _backgroundCacheTimer = Timer(const Duration(milliseconds: 3500), () {
+      if (_player.playing &&
+          _player.processingState == ProcessingState.ready &&
+          !isSongLoading &&
+          !_isSeekInProgress) {
+        _triggerCurrentSongBackgroundCache();
+      }
+    });
+  }
+
+  void _triggerCurrentSongBackgroundCache() async {
+    try {
+      final current = mediaItem.value;
+      if (current == null) return;
+      final rawUrl = (current.extras?['url'] ?? '') as String;
+
+      // If current song is already local/cached/downloaded, immediately satisfy Golden Rules 2 & 3!
+      if (rawUrl.isEmpty ||
+          rawUrl.startsWith('file://') ||
+          await SmartAudioCacheManager().getCachedAudioPath(current.id) != null ||
+          (Hive.isBoxOpen('SongDownloads') &&
+              Hive.box('SongDownloads').containsKey(current.id))) {
+        await _onCurrentSongFullyCached(current.id);
+        return;
+      }
+
+      final cacheEnabled = Hive.box('AppPrefs').get('cacheSongs') ?? true;
+      if (!cacheEnabled) {
+        // Still allow next-song chunk prefetch when user explicitly disabled disk caching
+        await _onCurrentSongFullyCached(current.id);
+        return;
+      }
+
+      final int totalSize = (current.extras?['size'] as int?) ?? 0;
+      final String codec = (current.extras?['codec'] as String?) ?? 'mp4a';
+      final String mimeType = codec.contains('opus') ? 'audio/webm' : 'audio/mp4';
+
+      await SmartAudioCacheManager().completeCurrentSongCache(
+        songId: current.id,
+        audioUrl: rawUrl,
+        totalSize: totalSize,
+        mimeType: mimeType,
+        title: current.title,
+        artist: current.artist,
+        shouldYieldBandwidth: () =>
+            StreamProxy.hasActiveUpstreamFetch ||
+            _isSeekInProgress ||
+            !_player.playing,
+        onCached: _onCurrentSongFullyCached,
+      );
+    } catch (e) {
+      printERROR('Error in _triggerCurrentSongBackgroundCache: $e');
+    }
+  }
+
+  Future<void> _preloadNextTrackAndChunk() async {
+    // 1. Guard: Only preload when player is actively playing and ready
+    if (isSongLoading || !_player.playing || _player.processingState != ProcessingState.ready) {
+      return;
+    }
+
+    // 2. Guard: Loop mode on single song repeats the current track, no next track needed
+    if (loopModeEnabled) {
+      traceLog('[Preload] Skipped: Single-track loop mode is active');
+      return;
+    }
+
+    final nextIndex = _peekNextSongIndex();
+    if (nextIndex == null || nextIndex < 0 || nextIndex >= queue.value.length) {
+      traceLog('[Preload] Skipped: No upcoming track in queue to preload');
+      return;
+    }
+
+    final nextSong = queue.value[nextIndex];
+    final songId = nextSong.id;
+
+    if (songId.isEmpty || songId == 'none' || songId == 'null') {
+      traceLog('[Preload] Skipped: Invalid song ID "$songId" at queue index $nextIndex');
+      return;
+    }
+
+    // 3. Guard: Local downloads and offline cache don't need network prefetching
+    if (Hive.isBoxOpen("SongDownloads") && Hive.box("SongDownloads").containsKey(songId)) {
+      traceLog('[Preload] Skipped chunk prefetch: "$songId" is downloaded locally');
+      return;
+    }
+    if (Hive.isBoxOpen("SongsCache") && Hive.box("SongsCache").containsKey(songId)) {
+      traceLog('[Preload] Skipped chunk prefetch: "$songId" is cached offline');
+      return;
+    }
+
+    // Ensure memory only holds the next upcoming track
+    AudioChunkPreloader.clearIfNot(songId);
+
+    if (AudioChunkPreloader.hasChunk(songId)) {
+      traceLog('[Preload] Chunk for next track "$songId" (${nextSong.title}) is already cached');
+      return;
+    }
+
+    if (_inFlightPreloads.contains(songId)) {
+      traceLog('[Preload] Skipped: Preload for "$songId" is already in-flight');
+      return;
+    }
+
+    final int currentSeq = ++_preloadRequestSeq;
+    _inFlightPreloads.add(songId);
+    final sw = Stopwatch()..start();
+
+    try {
+      // Step A: Resolve or reuse stream metadata
+      traceLog('[Preload] Resolving stream metadata for next track "${nextSong.title}" ($songId)...');
+      final streamInfo = await checkNGetUrl(songId);
+      sw.stop();
+
+      // Ensure playback state hasn't advanced or changed during the network request
+      if (currentSeq != _preloadRequestSeq || !_player.playing || isSongLoading) {
+        traceLog('[Preload] Discarded: Playback state advanced during metadata resolution');
+        return;
+      }
+
+      if (!streamInfo.playable || streamInfo.audio == null) {
+        traceLog('[Preload] Could not resolve stream URL for "${nextSong.title}" ($songId)');
+        return;
+      }
+
+      final audioObj = streamInfo.audio!;
+      final audioUrl = audioObj.url;
+      final totalSize = audioObj.size;
+      final codec = audioObj.audioCodec.toString();
+      final mimeType = codec.contains('opus') ? 'audio/webm' : 'audio/mp4';
+
+      if (!audioUrl.startsWith('http') || isExpired(url: audioUrl)) {
+        traceLog('[Preload] Stream URL for "$songId" is invalid or expired');
+        return;
+      }
+
+      // Step B: Prefetch 256 KB first audio chunk
+      traceLog('[Preload] Prefetching first 256 KB audio chunk for "${nextSong.title}" ($songId)...');
+      final prefetchSuccess = await AudioChunkPreloader.prefetchChunk(
+        songId: songId,
+        url: audioUrl,
+        totalSize: totalSize,
+        mimeType: mimeType,
+        userAgent: StreamProxy.resolveUserAgent(audioUrl),
+        isUrlExpired: (url) => isExpired(url: url),
+      );
+
+      if (prefetchSuccess) {
+        // Persist prefetched chunk to disk so partial/offline replay works cleanly
+        final chunk = AudioChunkPreloader.getChunk(songId);
+        if (chunk != null) {
+          await SmartAudioCacheManager().persistPrefetchedStartChunk(
+            songId: songId,
+            bytes: chunk.bytes,
+            totalSize: totalSize,
+            mimeType: mimeType,
+            url: audioUrl,
+          );
+        }
+        // Pre-register with StreamProxy so proxy URL is ready immediately
+        if (StreamProxy.isRunning && !GetPlatform.isDesktop) {
+          StreamProxy.getProxyUrl(
+            songId: songId,
+            originalUrl: audioUrl,
+            totalSize: totalSize,
+            mimeType: mimeType,
+            title: nextSong.title,
+            artist: nextSong.artist,
+          );
+        }
+        traceLog('[Preload] Successfully cached 256 KB chunk for "${nextSong.title}" ($songId)');
+      }
+    } catch (e) {
+      traceLog('[Preload] Error during next track prefetch: $e');
+    } finally {
+      _inFlightPreloads.remove(songId);
+    }
+  }
+
   int _getPrevSongIndex() {
     if (shuffleModeEnabled) {
       if (currentShuffleIndex - 1 < 0) {
@@ -392,7 +1064,6 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
   Future<void> skipToNext() async {
     final index = _getNextSongIndex();
     if (index != currentIndex) {
-      if (_player.position != Duration.zero) _player.seek(Duration.zero);
       await customAction("playByIndex", {'index': index});
     } else {
       _player.seek(Duration.zero);
@@ -406,7 +1077,6 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
       _player.seek(Duration.zero);
       return;
     }
-    _player.seek(Duration.zero);
     final index = _getPrevSongIndex();
     if (index != currentIndex) {
       await customAction("playByIndex", {'index': index});
@@ -438,23 +1108,49 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
     switch (name) {
 
       case 'dispose':
+        _connectivitySubscription?.cancel();
         await _player.dispose();
         super.stop();
         break;
 
       case 'playByIndex':
+        _backgroundCacheTimer?.cancel();
+        _preloadScheduler.onTrackTransition(cancelTimer: () => _stablePlaybackTimer?.cancel());
+        AudioChunkPreloader.cancelActivePrefetch(reason: 'playByIndex track transition');
+        _positionBeforeNetworkInterruption = Duration.zero;
+        _wasPlayingBeforeNetworkInterruption = false;
+        _cachedRuleTriggeredForSongId = null;
+        final int thisRequestSeq = ++_playRequestSeq;
+        _isTransitioningTrack = true;
+        isSongLoading = true;
         final songIndex = extras!['index'];
         currentIndex = songIndex;
-        // Instantly stop previous track playback so it halts immediately while new track loads
+        var currentSong = queue.value[currentIndex];
+        final isFav = Hive.isBoxOpen("LIBFAV") && Hive.box("LIBFAV").containsKey(currentSong.id);
+        SmartAudioCacheManager().recordSongPlay(currentSong.id, isFavorite: isFav);
+        // Stop ExoPlayer FIRST cleanly before cancelling previous StreamProxy sockets so no stale socket error fires
         try {
-          _player.stop();
+          await _player.stop();
         } catch (_) {}
+        if (thisRequestSeq != _playRequestSeq || songIndex != currentIndex) {
+          return;
+        }
+        SmartAudioCacheManager().cancelIfDifferentSong(currentSong.id);
+        StreamProxy.cancelSessionsForOtherSongs(currentSong.id);
         final isNewUrlReq = extras['newUrl'] ?? false;
         final bool restoreSession = extras['restoreSession'] ?? false;
-        var currentSong = queue.value[currentIndex];
 
-        final int thisRequestSeq = ++_playRequestSeq;
-        isSongLoading = true;
+        final trace = (PlaybackTracker.activeTrace != null &&
+                PlaybackTracker.activeTrace!.songId == currentSong.id &&
+                !PlaybackTracker.activeTrace!.isSummaryPrinted)
+            ? PlaybackTracker.activeTrace!
+            : PlaybackTracker.startTrace(
+                songId: currentSong.id,
+                songTitle: currentSong.title,
+                trigger: 'playByIndex',
+              );
+        trace.markResolutionStart();
+
         playbackState.add(playbackState.value
             .copyWith(processingState: AudioProcessingState.loading));
         mediaItem.add(currentSong);
@@ -469,20 +1165,18 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
                         songsUrlCacheBox.get(currentSong.id)['lowQualityAudio']?['url'])
                     ?.toString());
 
-        // If not cached, debounce 250ms to absorb rapid user next/prev button clicks
-        if (!isCached) {
-          await Future.delayed(const Duration(milliseconds: 250));
-          if (thisRequestSeq != _playRequestSeq || songIndex != currentIndex) {
-            return; // Outdated rapid-skip request, ignore before hitting network
-          }
-        }
-
         final streamInfo = await checkNGetUrl(currentSong.id, generateNewUrl: isNewUrlReq);
+        trace.markResolutionEnd(
+          cacheHit: isCached,
+          source: isCached ? 'SongsUrlCache (Hive)' : 'YouTube InnerTube API',
+        );
+
         if (thisRequestSeq != _playRequestSeq || songIndex != currentIndex) {
           return;
         } else if (!streamInfo.playable || streamInfo.audio == null) {
           currentSongUrl = null;
           isSongLoading = false;
+          _isTransitioningTrack = false;
           Get.find<PlayerController>().notifyPlayError(streamInfo.statusMSG);
           playbackState.add(playbackState.value.copyWith(
               processingState: AudioProcessingState.error,
@@ -506,7 +1200,28 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         mediaItem.add(currentSong);
         playbackState
             .add(playbackState.value.copyWith(queueIndex: currentIndex));
-        await _player.setAudioSource(_createAudioSource(currentSong));
+        if (!GetPlatform.isDesktop && !StreamProxy.isRunning) {
+          await StreamProxy.ensureStarted();
+        }
+        trace.markSetSourceStart();
+        try {
+          await _player
+              .setAudioSource(_createAudioSource(currentSong))
+              .timeout(const Duration(seconds: 12));
+        } catch (e) {
+          if (thisRequestSeq != _playRequestSeq || songIndex != currentIndex) {
+            return;
+          }
+          isSongLoading = false;
+          _isTransitioningTrack = false;
+          await _handlePlaybackError(e);
+          return;
+        }
+        trace.markSetSourceEnd();
+
+        if (thisRequestSeq != _playRequestSeq || songIndex != currentIndex) {
+          return;
+        }
 
         if (_player.duration != null) {
           currentSong = currentSong.copyWith(duration: _player.duration);
@@ -515,6 +1230,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         }
 
         isSongLoading = false;
+        _isTransitioningTrack = false;
         if (loudnessNormalizationEnabled && GetPlatform.isAndroid) {
           _normalizeVolume(audioObj.loudnessDb);
         }
@@ -531,6 +1247,8 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         } else {
           await _player.play();
         }
+        _scheduleStablePlaybackPreload();
+        _scheduleCurrentSongBackgroundCache();
         break;
 
       case 'checkWithCacheDb':
@@ -566,22 +1284,66 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         break;
 
       case 'setSourceNPlay':
-        var currMed = (extras!['mediaItem'] as MediaItem);
-        // Instantly stop previous track playback so it halts immediately while new track loads
-        try {
-          _player.stop();
-        } catch (_) {}
-        final futureStreamInfo = checkNGetUrl(currMed.id);
+        _backgroundCacheTimer?.cancel();
+        _preloadScheduler.onTrackTransition(cancelTimer: () => _stablePlaybackTimer?.cancel());
+        AudioChunkPreloader.cancelActivePrefetch(reason: 'setSourceNPlay track transition');
+        _positionBeforeNetworkInterruption = Duration.zero;
+        _wasPlayingBeforeNetworkInterruption = false;
+        _cachedRuleTriggeredForSongId = null;
+        final int thisRequestSeq = ++_playRequestSeq;
+        _isTransitioningTrack = true;
         isSongLoading = true;
+        var currMed = (extras!['mediaItem'] as MediaItem);
+        final isFav = Hive.isBoxOpen("LIBFAV") && Hive.box("LIBFAV").containsKey(currMed.id);
+        SmartAudioCacheManager().recordSongPlay(currMed.id, isFavorite: isFav);
+        // Stop ExoPlayer FIRST cleanly before cancelling previous StreamProxy sockets
+        try {
+          await _player.stop();
+        } catch (_) {}
+        if (thisRequestSeq != _playRequestSeq) {
+          return;
+        }
+        SmartAudioCacheManager().cancelIfDifferentSong(currMed.id);
+        StreamProxy.cancelSessionsForOtherSongs(currMed.id);
+
+        final trace = (PlaybackTracker.activeTrace != null &&
+                PlaybackTracker.activeTrace!.songId == currMed.id &&
+                !PlaybackTracker.activeTrace!.isSummaryPrinted)
+            ? PlaybackTracker.activeTrace!
+            : PlaybackTracker.startTrace(
+                songId: currMed.id,
+                songTitle: currMed.title,
+                trigger: 'setSourceNPlay',
+              );
+        trace.markResolutionStart();
+
+        final songsUrlCacheBox = Hive.box("SongsUrlCache");
+        final bool isCached = songsUrlCacheBox.containsKey(currMed.id) &&
+            songsUrlCacheBox.get(currMed.id) is Map &&
+            !isExpired(
+                url: (songsUrlCacheBox.get(currMed.id)['highQualityAudio']?['url'] ??
+                        songsUrlCacheBox.get(currMed.id)['lowQualityAudio']?['url'])
+                    ?.toString());
+
+        final futureStreamInfo = checkNGetUrl(currMed.id);
         currentIndex = 0;
         mediaItem.add(currMed);
         if (queue.value.isEmpty || queue.value.length <= 1) {
           queue.add([currMed]);
         }
         final streamInfo = (await futureStreamInfo);
+        trace.markResolutionEnd(
+          cacheHit: isCached,
+          source: isCached ? 'SongsUrlCache (Hive)' : 'YouTube InnerTube API',
+        );
+
+        if (thisRequestSeq != _playRequestSeq || mediaItem.value?.id != currMed.id) {
+          return;
+        }
         if (!streamInfo.playable || streamInfo.audio == null) {
           currentSongUrl = null;
           isSongLoading = false;
+          _isTransitioningTrack = false;
           Get.find<PlayerController>().notifyPlayError(streamInfo.statusMSG);
           playbackState.add(playbackState.value
               .copyWith(processingState: AudioProcessingState.error));
@@ -602,7 +1364,28 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         currentSongUrl = audioObj.url;
         mediaItem.add(currMed);
 
-        await _player.setAudioSource(_createAudioSource(currMed));
+        if (!GetPlatform.isDesktop && !StreamProxy.isRunning) {
+          await StreamProxy.ensureStarted();
+        }
+        trace.markSetSourceStart();
+        try {
+          await _player
+              .setAudioSource(_createAudioSource(currMed))
+              .timeout(const Duration(seconds: 12));
+        } catch (e) {
+          if (thisRequestSeq != _playRequestSeq || mediaItem.value?.id != currMed.id) {
+            return;
+          }
+          isSongLoading = false;
+          _isTransitioningTrack = false;
+          await _handlePlaybackError(e);
+          return;
+        }
+        trace.markSetSourceEnd();
+
+        if (thisRequestSeq != _playRequestSeq || mediaItem.value?.id != currMed.id) {
+          return;
+        }
 
         if (_player.duration != null) {
           currMed = currMed.copyWith(duration: _player.duration);
@@ -613,6 +1396,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         }
 
         isSongLoading = false;
+        _isTransitioningTrack = false;
 
         // Normalize audio
         if (loudnessNormalizationEnabled && GetPlatform.isAndroid) {
@@ -620,6 +1404,8 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         }
 
         await _player.play();
+        _scheduleStablePlaybackPreload();
+        _scheduleCurrentSongBackgroundCache();
         break;
 
       case 'toggleSkipSilence':
@@ -825,35 +1611,88 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
 // Work around used [useNewInstanceOfExplode = false] to Fix Connection closed before full header was received issue
   Future<HMStreamingData> checkNGetUrl(String songId,
-      {bool generateNewUrl = false, bool offlineReplacementUrl = false}) async {
+      {bool generateNewUrl = false,
+      bool offlineReplacementUrl = false,
+      bool bypassPrimary = false}) async {
     printINFO("Requested id : $songId");
-    final songDownloadsBox = Hive.box("SongDownloads");
-    if (!offlineReplacementUrl &&
-        (await Hive.openBox("SongsCache")).containsKey(songId)) {
-      printINFO("Got Song from cachedbox ($songId)");
-      // if contains stream Info
-      final streamInfo = Hive.box("SongsCache").get(songId)["streamInfo"];
-      Audio? cacheAudioPlaceholder;
-      if (streamInfo != null && streamInfo.isNotEmpty) {
-        streamInfo[1]['url'] = "file://$_cacheDir/cachedSongs/$songId.mp3";
-        cacheAudioPlaceholder = Audio.fromJson(streamInfo[1]);
-      } else {
-        cacheAudioPlaceholder = Audio(
-            audioCodec: Codec.mp4a,
-            bitrate: 0,
-            loudnessDb: 0,
-            duration: 0,
-            size: 0,
-            url: "file://$_cacheDir/cachedSongs/$songId.mp3",
-            itag: 0);
-      }
 
-      return HMStreamingData(
-          playable: true,
-          statusMSG: "OK",
-          lowQualityAudio: cacheAudioPlaceholder,
-          highQualityAudio: cacheAudioPlaceholder);
-    } else if (!offlineReplacementUrl && songDownloadsBox.containsKey(songId)) {
+    // 1. Check SmartAudioCache (Instant local playback from Spotify-style LRU cache)
+    if (!offlineReplacementUrl) {
+      final smartCachedPath =
+          await SmartAudioCacheManager().getCachedAudioPath(songId);
+      if (smartCachedPath != null && await File(smartCachedPath).exists()) {
+        final fileSize = await File(smartCachedPath).length();
+        if (fileSize > 1024) {
+          printINFO("Got Song from SmartAudioCache ($songId) -> $smartCachedPath (${fileSize ~/ 1024} KB)");
+          final cacheAudioPlaceholder = Audio(
+              audioCodec: Codec.mp4a,
+              bitrate: 128000,
+              loudnessDb: 0.0,
+              duration: 0,
+              size: fileSize,
+              url: "file://$smartCachedPath",
+              itag: 140);
+
+          return HMStreamingData(
+              playable: true,
+              statusMSG: "OK",
+              lowQualityAudio: cacheAudioPlaceholder,
+              highQualityAudio: cacheAudioPlaceholder);
+        }
+      }
+    }
+
+    final songDownloadsBox = Hive.box("SongDownloads");
+    if (!offlineReplacementUrl) {
+      final songsCacheBox = await Hive.openBox("SongsCache");
+      if (songsCacheBox.containsKey(songId)) {
+        final cachedEntry = songsCacheBox.get(songId);
+        String? realFilePath;
+        if (cachedEntry is Map) {
+          final streamInfo = cachedEntry["streamInfo"];
+          if (streamInfo is List && streamInfo.length > 1 && streamInfo[1] is Map) {
+            final rawUrl = (streamInfo[1]['url'] ?? '').toString();
+            if (rawUrl.startsWith('file://')) {
+              realFilePath = rawUrl.replaceFirst('file://', '');
+            } else if (rawUrl.isNotEmpty && !rawUrl.startsWith('http')) {
+              realFilePath = rawUrl;
+            }
+          }
+        }
+        if (realFilePath == null || !await File(realFilePath).exists()) {
+          final legacyPath = "$_cacheDir/cachedSongs/$songId.mp3";
+          if (await File(legacyPath).exists()) {
+            realFilePath = legacyPath;
+          }
+        }
+
+        if (realFilePath != null && await File(realFilePath).exists()) {
+          final fSize = await File(realFilePath).length();
+          if (fSize > 1024) {
+            printINFO("Got Song from SongsCache ($songId) -> $realFilePath");
+            final cacheAudioPlaceholder = Audio(
+                audioCodec: Codec.mp4a,
+                bitrate: 128000,
+                loudnessDb: 0.0,
+                duration: 0,
+                size: fSize,
+                url: "file://$realFilePath",
+                itag: 140);
+
+            return HMStreamingData(
+                playable: true,
+                statusMSG: "OK",
+                lowQualityAudio: cacheAudioPlaceholder,
+                highQualityAudio: cacheAudioPlaceholder);
+          }
+        } else {
+          printINFO("Purging phantom SongsCache entry for $songId (file missing on disk)");
+          await songsCacheBox.delete(songId);
+        }
+      }
+    }
+
+    if (!offlineReplacementUrl && songDownloadsBox.containsKey(songId)) {
       final song = songDownloadsBox.get(songId);
       final streamInfoJson = song["streamInfo"];
       final path = song['url'];
@@ -902,11 +1741,28 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
       }
       //in case file doesnot found in storage, song will be played online
       return checkNGetUrl(songId, offlineReplacementUrl: true);
-    } else {
-      //check if song stream url is cached and allocate url accordingly
-      final songsUrlCacheBox = Hive.box("SongsUrlCache");
-      final qualityIndex = Hive.box('AppPrefs').get('streamingQuality') ?? 1;
-      HMStreamingData? streamInfo;
+    }
+
+    // 3. If track is not fully cached locally, check connectivity (allow if partial chunk exists!)
+    bool isDeviceOffline = false;
+    try {
+      final connResults = await Connectivity().checkConnectivity();
+      isDeviceOffline = connResults.every((r) => r == ConnectivityResult.none);
+      if (isDeviceOffline &&
+          !AudioChunkPreloader.hasChunk(songId) &&
+          !(await SmartAudioCacheManager().hasPartialStartChunk(songId))) {
+        printINFO("Cannot stream $songId: Device is offline and song is not cached locally");
+        return HMStreamingData(
+          playable: false,
+          statusMSG: 'Offline: Song is not cached for offline playback',
+        );
+      }
+    } catch (_) {}
+
+    //check if song stream url is cached and allocate url accordingly
+    final songsUrlCacheBox = Hive.box("SongsUrlCache");
+    final qualityIndex = Hive.box('AppPrefs').get('streamingQuality') ?? 1;
+    HMStreamingData? streamInfo;
       if (songsUrlCacheBox.containsKey(songId) && !generateNewUrl) {
         try {
           final streamInfoJson = songsUrlCacheBox.get(songId);
@@ -919,6 +1775,24 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
                 !isExpired(url: testUrl.toString())) {
               printINFO("Got cached Url ($songId)");
               streamInfo = HMStreamingData.fromJson(streamInfoJson);
+              final candidate = streamInfo.highQualityAudio ?? streamInfo.lowQualityAudio;
+              final bool isUnattestedAdaptive = candidate != null &&
+                  !isDeviceOffline &&
+                  candidate.itag != 18 &&
+                  !candidate.url.contains('ratebypass=yes');
+              if (candidate != null &&
+                  (isUnattestedAdaptive ||
+                      StreamProvider.isSuspiciousAudioCandidate(
+                        itag: candidate.itag,
+                        bitrate: candidate.bitrate,
+                        size: candidate.size,
+                        durationMs: candidate.duration,
+                        url: candidate.url,
+                      ))) {
+                printINFO("Cached stream for ($songId) was unattested/suspicious. Purging from cache.");
+                songsUrlCacheBox.delete(songId);
+                streamInfo = null;
+              }
             } else {
               songsUrlCacheBox.delete(songId);
             }
@@ -928,17 +1802,22 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         }
       }
 
+      if (isDeviceOffline && (streamInfo == null || !streamInfo.playable)) {
+        return HMStreamingData(
+          playable: false,
+          statusMSG: 'Offline: Song is not cached for offline playback',
+        );
+      }
+
       if (streamInfo == null || !streamInfo.playable) {
         try {
-          final token = RootIsolateToken.instance;
-          final streamInfoJson =
-              await Isolate.run(() => getStreamInfo(songId, token));
+          final streamInfoJson = await getStreamInfo(songId, null, bypassPrimary);
           streamInfo = HMStreamingData.fromJson(streamInfoJson);
           if (streamInfo.playable) {
             songsUrlCacheBox.put(songId, streamInfoJson);
           }
         } catch (e) {
-          printERROR("getStreamInfo Isolate error: $e");
+          printERROR("getStreamInfo error: $e");
           streamInfo = HMStreamingData(
             playable: false,
             statusMSG: e.toString(),
@@ -948,7 +1827,6 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
       streamInfo.setQualityIndex(qualityIndex as int);
       return streamInfo;
-    }
   }
 }
 
