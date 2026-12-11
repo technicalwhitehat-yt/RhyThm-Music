@@ -203,6 +203,43 @@ class Body extends StatelessWidget {
                         final items = homeScreenController
                                 .isContentFetched.value
                             ? [
+                                if (homeScreenController.isOfflineMode.value)
+                                  Container(
+                                    margin: const EdgeInsets.only(
+                                        right: 16, bottom: 14),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 14, vertical: 10),
+                                    decoration: BoxDecoration(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .secondaryContainer
+                                          .withValues(alpha: 0.45),
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          Icons.offline_pin_rounded,
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .secondary,
+                                          size: 22,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Text(
+                                            homeScreenController.quickPicks
+                                                    .value.songList.isNotEmpty
+                                                ? "Offline Mode • ${homeScreenController.quickPicks.value.songList.length} cached track${homeScreenController.quickPicks.value.songList.length == 1 ? '' : 's'} ready"
+                                                : "Offline Mode • No cached songs yet — stream a song online to cache it automatically",
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodyMedium,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                                 Obx(() => homeScreenController
                                         .quickPicks.value.songList.isNotEmpty
                                     ? QuickPicksWidget(

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_lyric/lyric_ui/ui_netease.dart';
 import 'package:hive/hive.dart';
 import 'package:get/get.dart';
@@ -299,6 +300,30 @@ class PlayerController extends GetxController
     });
   }
 
+  List<MediaItem> _buildOfflineAutoQueue(MediaItem? anchor) {
+    final others = SmartAudioCacheManager().getOfflinePlayableSongs(
+      excludeSongId: anchor?.id,
+    );
+    return [
+      if (anchor != null) anchor,
+      ...others,
+    ];
+  }
+
+  Future<bool> _isDeviceCurrentlyOffline() async {
+    if (Get.isRegistered<HomeScreenController>() &&
+        Get.find<HomeScreenController>().isOfflineMode.value) {
+      return true;
+    }
+    try {
+      final results = await Connectivity().checkConnectivity();
+      return results.isEmpty ||
+          results.every((r) => r == ConnectivityResult.none);
+    } catch (_) {
+      return false;
+    }
+  }
+
   ///pushSongToPlaylist method clear previous song queue, plays the tapped song and push related
   ///songs into Queue
   Future<void> pushSongToQueue(MediaItem? mediaItem,
@@ -329,10 +354,30 @@ class PlayerController extends GetxController
       );
     }
 
+    Future<void> applyOfflineAutoQueue() async {
+      if (playlistid != null || seq != _pushQueueSeq) return;
+      final offlineTracks = _buildOfflineAutoQueue(mediaItem);
+      if (offlineTracks.length > 1) {
+        playinfrom.value = PlaylingFrom(
+          type: PlaylingFromType.SELECTION,
+          name: "cachedOrOffline".tr,
+        );
+        await _audioHandler.updateQueue(offlineTracks);
+        if (seq != _pushQueueSeq) return;
+        if (isShuffleModeEnabled.isTrue) {
+          await _audioHandler.customAction("shuffleCmd", {"index": 0});
+        }
+      }
+    }
+
     Future.delayed(
       playlistid != null ? Duration.zero : const Duration(milliseconds: 250),
       () async {
         if (seq != _pushQueueSeq) return;
+        if (playlistid == null && await _isDeviceCurrentlyOffline()) {
+          await applyOfflineAutoQueue();
+          return;
+        }
         try {
           final content = await _musicServices.getWatchPlaylist(
               videoId: mediaItem?.id ?? "", radio: radio, playlistId: playlistid);
@@ -341,6 +386,9 @@ class PlayerController extends GetxController
           if (content['tracks'] != null && (content['tracks'] as List).isNotEmpty) {
             await _audioHandler
                 .updateQueue(List<MediaItem>.from(content['tracks']));
+          } else {
+            await applyOfflineAutoQueue();
+            return;
           }
           if (seq != _pushQueueSeq) return;
           if (isShuffleModeEnabled.isTrue) {
@@ -355,6 +403,7 @@ class PlayerController extends GetxController
           }
         } catch (e, st) {
           printERROR("pushSongToQueue getWatchPlaylist error: $e\n$st");
+          await applyOfflineAutoQueue();
         }
       },
     ).then((value) async {
@@ -363,7 +412,9 @@ class PlayerController extends GetxController
         _playerPanelCheck();
         await _audioHandler.customAction("playByIndex", {"index": 0});
       } else {
-        if (Hive.box("AppPrefs").get("discoverContentType") == "BOLI") {
+        final offline = await _isDeviceCurrentlyOffline();
+        if (!offline &&
+            Hive.box("AppPrefs").get("discoverContentType") == "BOLI") {
           Get.find<HomeScreenController>()
               .changeDiscoverContent("BOLI", songId: mediaItem!.id);
         }

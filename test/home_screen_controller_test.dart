@@ -1,14 +1,18 @@
 // ignore_for_file: must_call_super
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:hive/hive.dart';
+import 'package:rhythm_music/models/media_Item_builder.dart';
 import 'package:rhythm_music/models/playlist.dart';
 import 'package:rhythm_music/models/quick_picks.dart';
 import 'package:rhythm_music/services/music_service.dart';
 import 'package:rhythm_music/services/nav_parser.dart';
+import 'package:rhythm_music/services/smart_audio_cache_manager.dart';
 import 'package:rhythm_music/ui/screens/Home/home_screen_controller.dart';
 import 'package:rhythm_music/ui/screens/Settings/settings_screen_controller.dart';
 
@@ -259,6 +263,80 @@ void main() {
       });
 
       expect(res, isEmpty);
+    });
+
+    test('HomeScreenController switches to Offline Mode with cached songs/playlists when offline and restores online snapshot when back online', () async {
+      await Hive.openBox('SongsCache');
+      await Hive.openBox('SongDownloads');
+      await Hive.openBox('LIBFAV');
+      await SmartAudioCacheManager().init(overrideBaseDir: tempDir, forceReinit: true);
+
+      // Seed cached audio files + SongsCache + Favorite
+      final cachedFile1 = File('${SmartAudioCacheManager().cacheDirectory.path}/cached_regular.m4a');
+      final cachedFile2 = File('${SmartAudioCacheManager().cacheDirectory.path}/cached_fav.m4a');
+      await cachedFile1.writeAsBytes(Uint8List(2048), flush: true);
+      await cachedFile2.writeAsBytes(Uint8List(2048), flush: true);
+
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'cached_regular',
+        filePath: cachedFile1.path,
+        sizeBytes: 2048,
+        title: 'Regular Cached Song',
+        artist: 'Artist R',
+        isFavorite: false,
+      );
+      await Hive.box('LIBFAV').put(
+        'cached_fav',
+        MediaItemBuilder.toJson(_sampleSong('cached_fav', 'Fav Cached Song')),
+      );
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'cached_fav',
+        filePath: cachedFile2.path,
+        sizeBytes: 2048,
+        title: 'Fav Cached Song',
+        artist: 'Artist F',
+        isFavorite: true,
+      );
+
+      // Online content loads normally first
+      fakeMusic.onGetHome = (_) async => [
+            {
+              'title': 'Quick picks',
+              'contents': [_sampleSong('online_1', 'Online Hit Track')],
+            },
+            {
+              'title': 'Trending Playlists',
+              'contents': [
+                _samplePlaylist('PL_ON_1', 'Online Playlist 1'),
+                _samplePlaylist('PL_ON_2', 'Online Playlist 2'),
+              ],
+            },
+          ];
+      final controller = HomeScreenController();
+      await controller.loadContentFromNetwork();
+      expect(controller.isOfflineMode.value, isFalse);
+      expect(controller.quickPicks.value.songList.first.id, equals('online_1'));
+
+      // Go offline -> Home swaps to cached tracks (favorites first!) + Offline Playlists
+      await controller.handleConnectivityChange([ConnectivityResult.none]);
+      expect(controller.isOfflineMode.value, isTrue);
+      expect(controller.networkError.value, isFalse);
+      expect(controller.quickPicks.value.title, equals('Offline • Cached Songs'));
+      expect(controller.quickPicks.value.songList.map((s) => s.id).toList(),
+          equals(['cached_fav', 'cached_regular']));
+      expect(controller.middleContent.length, equals(1));
+      final offlinePlaylistShelf = controller.middleContent.first as PlaylistContent;
+      expect(offlinePlaylistShelf.playlistList.any((p) => p.playlistId == 'SongsCache'), isTrue);
+
+      // Saved online snapshot in Hive must remain untouched (still 'online_1')
+      final savedQuickPicks = Hive.box('homeScreenData').get('quickPicks') as List;
+      expect(savedQuickPicks.first['videoId'], equals('online_1'));
+
+      // Back online -> restores online QuickPicks & server playlists immediately
+      await controller.handleConnectivityChange([ConnectivityResult.wifi]);
+      expect(controller.isOfflineMode.value, isFalse);
+      expect(controller.quickPicks.value.songList.first.id, equals('online_1'));
+      expect(controller.fixedContent.length, equals(1));
     });
   });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
@@ -26,11 +27,43 @@ class LibrarySongsController extends GetxController {
   List<MediaItem> tempListContainer = [];
   SortWidgetController? sortWidgetController;
   final additionalOperationMode = OperationMode.none.obs;
+  StreamSubscription<BoxEvent>? _songsCacheWatchSub;
 
   @override
   void onInit() {
     init();
     super.onInit();
+  }
+
+  @override
+  void onClose() {
+    _songsCacheWatchSub?.cancel();
+    super.onClose();
+  }
+
+  MediaItem? _safeMediaItemFromJson(dynamic item) {
+    try {
+      return MediaItemBuilder.fromJson(item);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _reloadSongsFromBoxes() {
+    if (!Hive.isBoxOpen("SongsCache") || !Hive.isBoxOpen("SongDownloads")) {
+      return;
+    }
+    final items = <MediaItem>[
+      ...Hive.box("SongsCache")
+          .values
+          .map(_safeMediaItemFromJson)
+          .whereType<MediaItem>(),
+      ...Hive.box("SongDownloads")
+          .values
+          .map(_safeMediaItemFromJson)
+          .whereType<MediaItem>(),
+    ];
+    librarySongsList.value = items;
   }
 
   Future<void> init() async {
@@ -56,13 +89,18 @@ class LibrarySongsController extends GetxController {
       //printINFO("all files: $downloadedFiles \n $songsList");
     }
 
-    // Also include songs stored in SmartAudioCache
+    // Also include songs stored in SmartAudioCache (.m4a, .mp4, .mp3, .webm)
     try {
+      await SmartAudioCacheManager().init();
+      await SmartAudioCacheManager().repairSongsCacheFromMetadata();
       final smartDir = SmartAudioCacheManager().cacheDirectory;
       if (smartDir.existsSync()) {
         for (final f in smartDir.listSync()) {
           final name = f.path.split(Platform.pathSeparator).last;
-          if (name.endsWith('.m4a') || name.endsWith('.mp4') || name.endsWith('.mp3')) {
+          if (name.endsWith('.m4a') ||
+              name.endsWith('.mp4') ||
+              name.endsWith('.mp3') ||
+              name.endsWith('.webm')) {
             final sId = name.substring(0, name.lastIndexOf('.'));
             if (sId.isNotEmpty && !songsList.contains(sId)) {
               songsList.add(sId);
@@ -73,22 +111,19 @@ class LibrarySongsController extends GetxController {
     } catch (_) {}
 
     final box = Hive.box("SongsCache");
-    for (var element in box.keys) {
-      if (!songsList.contains(element)) {
+    for (var element in box.keys.toList()) {
+      final idStr = element.toString();
+      if (!songsList.contains(idStr) &&
+          !SmartAudioCacheManager().isSongLocallyCachedSync(idStr)) {
         box.delete(element);
       }
     }
 
-    librarySongsList.value = box.values
-        .map<MediaItem?>((item) => MediaItemBuilder.fromJson(item))
-        .whereType<MediaItem>()
-        .toList();
-
-    librarySongsList.addAll(Hive.box("SongDownloads")
-        .values
-        .map<MediaItem?>((item) => MediaItemBuilder.fromJson(item))
-        .whereType<MediaItem>()
-        .toList());
+    _reloadSongsFromBoxes();
+    _songsCacheWatchSub?.cancel();
+    _songsCacheWatchSub = box.watch().listen((_) {
+      if (!isClosed) _reloadSongsFromBoxes();
+    });
     isSongFetched.value = true;
 
     //Remove deleted songs and expired songUrl from database

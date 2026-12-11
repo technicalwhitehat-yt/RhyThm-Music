@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
+import 'package:rhythm_music/models/media_Item_builder.dart';
 import 'package:rhythm_music/services/audio_chunk_preloader.dart';
 import 'package:rhythm_music/services/smart_audio_cache_manager.dart';
 import 'package:rhythm_music/services/stream_proxy.dart';
@@ -369,6 +370,182 @@ void main() {
       final afterStats = await SmartAudioCacheManager().getCacheStats();
       expect(afterStats.totalSongs, equals(1));
       expect(afterStats.pinnedSongs, equals(1));
+    });
+  });
+
+  group('End-to-end HTTP stream -> SmartAudioCache -> SongsCache DB -> Offline playback', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('rhythm_e2e_cache_test_');
+      Hive.init(tempDir.path);
+      await Hive.openBox('AppPrefs');
+      await Hive.openBox('LIBFAV');
+      await Hive.openBox('SongsCache');
+      await Hive.box('AppPrefs').put('cacheSongs', true);
+      await Hive.box('AppPrefs').put('maxCacheSizeMb', 500);
+      await SmartAudioCacheManager().init(
+        overrideBaseDir: tempDir,
+        forceReinit: true,
+      );
+    });
+
+    tearDown(() async {
+      SmartAudioCacheManager.onCacheRegistered = null;
+      await Hive.close();
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('Streams from upstream HTTP range server, caches to disk, syncs valid SongsCache MediaItem, and survives true offline', () async {
+      const totalBytes = 600 * 1024; // 600 KB across multiple 256 KB chunks
+      final expectedBytes = Uint8List.fromList(
+        List<int>.generate(totalBytes, (i) => (i * 17 + 5) & 0xFF),
+      );
+
+      final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      upstream.listen((HttpRequest req) async {
+        final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
+        int start = 0;
+        int end = totalBytes - 1;
+        if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+          final parts = rangeHeader.substring(6).split('-');
+          start = int.tryParse(parts[0]) ?? 0;
+          if (parts.length > 1 && parts[1].isNotEmpty) {
+            end = (int.tryParse(parts[1]) ?? (totalBytes - 1)).clamp(0, totalBytes - 1);
+          }
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/$totalBytes');
+        } else {
+          req.response.statusCode = HttpStatus.ok;
+        }
+        req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        req.response.contentLength = end - start + 1;
+        req.response.add(expectedBytes.sublist(start, end + 1));
+        await req.response.close();
+      });
+
+      const songId = 'e2e_cached_song_1';
+      final upstreamUrl =
+          'http://127.0.0.1:${upstream.port}/audio?expire=${(DateTime.now().millisecondsSinceEpoch ~/ 1000) + 3600}';
+
+      await StreamProxy.ensureStarted();
+      final proxyUrl = StreamProxy.getProxyUrl(
+        songId: songId,
+        originalUrl: upstreamUrl,
+        totalSize: totalBytes,
+        mimeType: 'audio/mp4',
+        title: 'KGF Test Track',
+        artist: 'Ravi Basrur',
+      );
+
+      // 1. Player streams opening range via StreamProxy
+      final client = HttpClient();
+      try {
+        final req = await client.getUrl(Uri.parse(proxyUrl));
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-131071');
+        final res = await req.close();
+        final streamedFirstPart = await res.fold<List<int>>([], (acc, d) => acc..addAll(d));
+        expect(streamedFirstPart, equals(expectedBytes.sublist(0, 131072)));
+      } finally {
+        client.close(force: true);
+      }
+
+      // 2. Background tail completion finishes remaining ranges -> finalizes onto disk
+      String? callbackSongId;
+      SmartAudioCacheManager.onCacheRegistered = (id) => callbackSongId = id;
+      await SmartAudioCacheManager().completeCurrentSongCache(
+        songId: songId,
+        audioUrl: upstreamUrl,
+        totalSize: totalBytes,
+        mimeType: 'audio/mp4',
+        title: 'KGF Test Track',
+        artist: 'Ravi Basrur',
+      );
+
+      // 3. Shut down mock upstream server completely to simulate 100% OFFLINE device
+      await upstream.close(force: true);
+
+      // 4. Verify disk file exists, byte-for-byte matches, and SongsCache parses via MediaItemBuilder
+      final cachedPath = await SmartAudioCacheManager().getCachedAudioPath(songId);
+      expect(cachedPath, isNotNull);
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync(songId), isTrue);
+      expect(callbackSongId, equals(songId));
+      expect(await File(cachedPath!).readAsBytes(), equals(expectedBytes));
+
+      final songsCacheEntry = Hive.box('SongsCache').get(songId);
+      expect(songsCacheEntry, isA<Map>());
+      final mediaItem = MediaItemBuilder.fromJson(songsCacheEntry);
+      expect(mediaItem.id, equals(songId));
+      expect(mediaItem.title, equals('KGF Test Track'));
+      expect(mediaItem.artist, equals('Ravi Basrur'));
+      expect(mediaItem.extras?['url'], equals('file://$cachedPath'));
+
+      // 5. Verify repairSongsCacheFromMetadata recovers malformed/deleted SongsCache rows
+      await Hive.box('SongsCache').put(songId, {'id': songId, 'title': 'Broken Row'});
+      final repaired = await SmartAudioCacheManager().repairSongsCacheFromMetadata();
+      expect(repaired, equals(1));
+      final repairedItem = MediaItemBuilder.fromJson(Hive.box('SongsCache').get(songId));
+      expect(repairedItem.id, equals(songId));
+      expect(repairedItem.title, equals('KGF Test Track'));
+    });
+
+    test('Caches song thumbnail locally and returns prioritized offline auto-queue excluding current track', () async {
+      final imgBytes = Uint8List.fromList(List<int>.generate(256, (i) => i & 0xFF));
+      final thumbServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      thumbServer.listen((HttpRequest req) async {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.contentLength = imgBytes.length;
+        req.response.add(imgBytes);
+        await req.response.close();
+      });
+
+      try {
+        final savedThumbPath = await SmartAudioCacheManager().cacheThumbnailLocally(
+          'thumb_song_1',
+          candidateUrls: ['http://127.0.0.1:${thumbServer.port}/cover.png'],
+        );
+        expect(savedThumbPath, isNotNull);
+        expect(await File(savedThumbPath!).exists(), isTrue);
+        expect(await File(savedThumbPath).readAsBytes(), equals(imgBytes));
+      } finally {
+        await thumbServer.close(force: true);
+      }
+
+      // Seed 2 cached songs and verify getOfflinePlayableSongs excludes anchor and prioritizes Favorite
+      final f1 = File('${SmartAudioCacheManager().cacheDirectory.path}/song_anchor.m4a');
+      final f2 = File('${SmartAudioCacheManager().cacheDirectory.path}/song_reg.m4a');
+      final f3 = File('${SmartAudioCacheManager().cacheDirectory.path}/song_fav.m4a');
+      await f1.writeAsBytes(Uint8List(2048), flush: true);
+      await f2.writeAsBytes(Uint8List(2048), flush: true);
+      await f3.writeAsBytes(Uint8List(2048), flush: true);
+
+      await Hive.box('LIBFAV').put('song_fav', {'videoId': 'song_fav'});
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'song_anchor',
+        filePath: f1.path,
+        sizeBytes: 2048,
+        title: 'Anchor',
+      );
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'song_reg',
+        filePath: f2.path,
+        sizeBytes: 2048,
+        title: 'Regular',
+      );
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'song_fav',
+        filePath: f3.path,
+        sizeBytes: 2048,
+        title: 'Fav',
+        isFavorite: true,
+      );
+
+      final autoQueue = SmartAudioCacheManager().getOfflinePlayableSongs(
+        excludeSongId: 'song_anchor',
+      );
+      expect(autoQueue.map((e) => e.id).toList(), equals(['song_fav', 'song_reg']));
     });
   });
 }

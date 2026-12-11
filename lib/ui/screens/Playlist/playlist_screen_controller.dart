@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:audio_service/audio_service.dart' show MediaItem;
@@ -18,6 +19,7 @@ import '../../../models/media_Item_builder.dart';
 import '../../../models/playlist.dart';
 import '../../../services/music_service.dart';
 import '../../../services/piped_service.dart';
+import '../../../services/smart_audio_cache_manager.dart';
 import '../Home/home_screen_controller.dart';
 import '../Library/library_controller.dart';
 
@@ -37,6 +39,7 @@ class PlaylistScreenController extends PlaylistAlbumScreenControllerBase
   // Add this RxBool to track export progress
   final isExporting = false.obs;
   final exportProgress = 0.0.obs;
+  StreamSubscription<BoxEvent>? _songsCacheWatchSub;
 
 
   // Title animation
@@ -83,6 +86,15 @@ class PlaylistScreenController extends PlaylistAlbumScreenControllerBase
     if (!isIdOnly && !playlist_.isCloudPlaylist) {
       playlist.value = playlist_;
       _animationController.forward();
+      if (playlistId == "SongsCache") {
+        await SmartAudioCacheManager().repairSongsCacheFromMetadata();
+        _songsCacheWatchSub?.cancel();
+        if (Hive.isBoxOpen("SongsCache")) {
+          _songsCacheWatchSub = Hive.box("SongsCache").watch().listen((_) {
+            if (!isClosed) fetchSongsfromDatabase("SongsCache");
+          });
+        }
+      }
       fetchSongsfromDatabase(playlistId);
       isContentFetched.value = true;
 
@@ -291,6 +303,7 @@ class PlaylistScreenController extends PlaylistAlbumScreenControllerBase
 
   @override
   void onClose() {
+    _songsCacheWatchSub?.cancel();
     tempListContainer.clear();
     _animationController.dispose();
     Get.find<HomeScreenController>().whenHomeScreenOnTop();

@@ -61,12 +61,23 @@ abstract class PlaylistAlbumScreenControllerBase extends GetxController {
   ///
   /// [id] - The unique identifier of the album/playlist.
   void fetchSongsfromDatabase(String id) async {
-    final box = await Hive.openBox(id);
+    final box = Hive.isBoxOpen(id) ? Hive.box(id) : await Hive.openBox(id);
     songList.value = box.values
-        .map<MediaItem?>((item) => MediaItemBuilder.fromJson(item))
+        .map<MediaItem?>((item) {
+          try {
+            return MediaItemBuilder.fromJson(item);
+          } catch (_) {
+            return null;
+          }
+        })
         .whereType<MediaItem>()
         .toList();
-    if (id != "SongDownloads") await box.close();
+    if (id != "SongDownloads" &&
+        id != "SongsCache" &&
+        id != "LIBFAV" &&
+        id != "LIBRP") {
+      await box.close();
+    }
     songList.value =
         id == "LIBRP" ? songList.reversed.toList() : songList.toList();
     checkDownloadStatus();

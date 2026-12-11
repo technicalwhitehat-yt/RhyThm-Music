@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:audio_service/audio_service.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -18,6 +20,7 @@ import '../../widgets/song_list_tile.dart';
 import '../../widgets/songinfo_bottom_sheet.dart';
 import '../../widgets/sort_widget.dart';
 import '../Library/library_controller.dart';
+import '../Settings/settings_screen_controller.dart';
 import 'playlist_screen_controller.dart';
 
 class PlaylistScreen extends StatelessWidget {
@@ -90,14 +93,44 @@ class PlaylistScreen extends StatelessWidget {
                                 )
                               ],
                             ),
-                            child: CachedNetworkImage(
-                              imageUrl: Thumbnail(playlistController
-                                      .playlist.value.thumbnailUrl)
-                                  .extraHigh,
-                              fit: landscape ? BoxFit.fitHeight : BoxFit.cover,
-                              width: landscape ? null : size.width,
-                              height: landscape ? size.height : size.width,
-                            ),
+                            child: () {
+                              final firstSongThumb = (playlistController
+                                          .songList.isNotEmpty &&
+                                      Get.isRegistered<
+                                          SettingsScreenController>())
+                                  ? File(
+                                      "${Get.find<SettingsScreenController>().supportDirPath}/thumbnails/${playlistController.songList.first.id}.png")
+                                  : null;
+                              if (!playlistController
+                                      .playlist.value.isCloudPlaylist &&
+                                  firstSongThumb != null &&
+                                  firstSongThumb.existsSync() &&
+                                  firstSongThumb.lengthSync() > 100) {
+                                return Image.file(
+                                  firstSongThumb,
+                                  fit: landscape
+                                      ? BoxFit.fitHeight
+                                      : BoxFit.cover,
+                                  width: landscape ? null : size.width,
+                                  height: landscape ? size.height : size.width,
+                                );
+                              }
+                              return CachedNetworkImage(
+                                imageUrl: Thumbnail(playlistController
+                                        .playlist.value.thumbnailUrl)
+                                    .extraHigh,
+                                fit:
+                                    landscape ? BoxFit.fitHeight : BoxFit.cover,
+                                width: landscape ? null : size.width,
+                                height: landscape ? size.height : size.width,
+                                errorWidget: (_, __, ___) => Image.asset(
+                                  "assets/icons/album.png",
+                                  fit: BoxFit.cover,
+                                  width: landscape ? null : size.width,
+                                  height: landscape ? size.height : size.width,
+                                ),
+                              );
+                            }(),
                           ),
                         );
                       }))

@@ -49,9 +49,28 @@ class ImageWidget extends StatelessWidget {
     //                 ? "${artist!.browseId}_artist"
     //                 : "";
 
-    /// only valid for offline songs
-    final bool offlineAvailable =
-        song != null && (song?.extras?["url"] ?? "").contains("file");
+    final String supportDir = Get.isRegistered<SettingsScreenController>()
+        ? Get.find<SettingsScreenController>().supportDirPath
+        : '';
+    final File? localThumbFile = (song != null && supportDir.isNotEmpty)
+        ? File("$supportDir/thumbnails/${song!.id}.png")
+        : null;
+    bool hasLocalThumb = false;
+    try {
+      hasLocalThumb = localThumbFile != null &&
+          localThumbFile.existsSync() &&
+          localThumbFile.lengthSync() > 100;
+    } catch (_) {}
+
+    Widget buildFallbackAsset() => Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.secondary,
+          shape: artist != null ? BoxShape.circle : BoxShape.rectangle,
+          borderRadius: artist != null ? null : BorderRadius.circular(10),
+        ),
+        child: Image.asset(
+            "assets/icons/${song != null ? "song" : artist != null ? "artist" : "album"}.png"));
 
     return Container(
       height: size,
@@ -61,13 +80,13 @@ class ImageWidget extends StatelessWidget {
         shape: artist != null ? BoxShape.circle : BoxShape.rectangle,
         borderRadius: artist != null ? null : BorderRadius.circular(5),
       ),
-      child: offlineAvailable
+      child: hasLocalThumb
           ? Image.file(
-              File(
-                  "${Get.find<SettingsScreenController>().supportDirPath}/thumbnails/${song!.id}.png"),
+              localThumbFile!,
               height: size,
               width: size,
               fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => buildFallbackAsset(),
             )
           : CachedNetworkImage(
               height: size,
@@ -77,19 +96,7 @@ class ImageWidget extends StatelessWidget {
               //cacheKey: cacheKey,
               imageUrl: imageUrl,
               fit: BoxFit.cover,
-              errorWidget: (context, url, error) {
-                return Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context).colorScheme.secondary,
-                      shape:
-                          artist != null ? BoxShape.circle : BoxShape.rectangle,
-                      borderRadius:
-                          artist != null ? null : BorderRadius.circular(10),
-                    ),
-                    child: Image.asset(
-                        "assets/icons/${song != null ? "song" : artist != null ? "artist" : "album"}.png"));
-              },
+              errorWidget: (context, url, error) => buildFallbackAsset(),
               progressIndicatorBuilder: ((_, __, ___) => Shimmer.fromColors(
                   baseColor: Colors.grey[500]!,
                   highlightColor: Colors.grey[300]!,

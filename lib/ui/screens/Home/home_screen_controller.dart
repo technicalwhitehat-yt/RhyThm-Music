@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:audio_service/audio_service.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:hive/hive.dart';
@@ -17,10 +20,13 @@ import '/ui/widgets/battery_optimization_dialog.dart';
 import '/services/update_service.dart';
 import '/services/permission_service.dart';
 import '/services/app_storage_service.dart';
+import '/services/smart_audio_cache_manager.dart';
+import '../Library/library_controller.dart';
 
 class HomeScreenController extends GetxController {
   final MusicServices _musicServices = Get.find<MusicServices>();
   final isContentFetched = false.obs;
+  final isOfflineMode = false.obs;
   final tabIndex = 0.obs;
   final networkError = false.obs;
   final quickPicks = QuickPicks([]).obs;
@@ -31,12 +37,150 @@ class HomeScreenController extends GetxController {
   final isHomeSreenOnTop = true.obs;
   final List<ScrollController> contentScrollControllers = [];
   bool reverseAnimationtransiton = false;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  StreamSubscription<BoxEvent>? _songsCacheWatchSub;
+  QuickPicks? _onlineQuickPicks;
+  List _onlineMiddleContent = [];
+  List _onlineFixedContent = [];
+  bool _hasLoadedOnlineContent = false;
 
   @override
   onInit() {
     super.onInit();
+    _initOfflineConnectivityListener();
     loadContent();
     if (updateCheckFlag) _checkNewVersion();
+  }
+
+  void _initOfflineConnectivityListener() {
+    try {
+      Connectivity().checkConnectivity().then((results) {
+        if (!isClosed) handleConnectivityChange(results);
+      }).catchError((_) {});
+      _connectivitySub = Connectivity().onConnectivityChanged.listen(
+        (results) {
+          if (!isClosed) handleConnectivityChange(results);
+        },
+        onError: (_) {},
+      );
+      if (Hive.isBoxOpen('SongsCache')) {
+        _songsCacheWatchSub = Hive.box('SongsCache').watch().listen((_) {
+          if (!isClosed && isOfflineMode.isTrue) {
+            switchToOfflineHome();
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  static bool isResultsOffline(List<ConnectivityResult> results) {
+    return results.isEmpty ||
+        results.every((r) => r == ConnectivityResult.none);
+  }
+
+  Future<void> handleConnectivityChange(List<ConnectivityResult> results) async {
+    final offline = isResultsOffline(results);
+    if (offline) {
+      if (!isOfflineMode.value) {
+        await switchToOfflineHome();
+      }
+    } else if (isOfflineMode.value) {
+      await switchBackToOnlineHome();
+    }
+  }
+
+  Future<void> switchToOfflineHome() async {
+    try {
+      await SmartAudioCacheManager().repairSongsCacheFromMetadata();
+    } catch (_) {}
+
+    final offlineSongs = SmartAudioCacheManager().getOfflinePlayableSongs();
+
+    final List<Playlist> offlinePlaylists = [];
+    final cachedCount = Hive.isBoxOpen('SongsCache')
+        ? Hive.box('SongsCache').length
+        : offlineSongs.length;
+    offlinePlaylists.add(
+      Playlist(
+        title: "cachedOrOffline".tr,
+        playlistId: "SongsCache",
+        thumbnailUrl: offlineSongs.isNotEmpty
+            ? offlineSongs.first.artUri.toString()
+            : Playlist.thumbPlaceholderUrl,
+        description: "$cachedCount songs",
+        isCloudPlaylist: false,
+      ),
+    );
+
+    if (Hive.isBoxOpen('SongDownloads') &&
+        Hive.box('SongDownloads').isNotEmpty) {
+      offlinePlaylists.add(
+        Playlist(
+          title: "downloads".tr,
+          playlistId: "SongDownloads",
+          thumbnailUrl: Playlist.thumbPlaceholderUrl,
+          description: "${Hive.box('SongDownloads').length} songs",
+          isCloudPlaylist: false,
+        ),
+      );
+    }
+
+    if (Hive.isBoxOpen('LIBFAV') && Hive.box('LIBFAV').isNotEmpty) {
+      offlinePlaylists.add(
+        Playlist(
+          title: "favorites".tr,
+          playlistId: "LIBFAV",
+          thumbnailUrl: Playlist.thumbPlaceholderUrl,
+          isCloudPlaylist: false,
+        ),
+      );
+    }
+
+    if (Get.isRegistered<LibraryPlaylistsController>()) {
+      final libPlsts = Get.find<LibraryPlaylistsController>().libraryPlaylists;
+      for (final pl in libPlsts) {
+        if (!pl.isCloudPlaylist &&
+            pl.playlistId != 'SongsCache' &&
+            pl.playlistId != 'SongDownloads' &&
+            pl.playlistId != 'LIBFAV' &&
+            pl.playlistId != 'LIBRP') {
+          offlinePlaylists.add(pl);
+        }
+      }
+    }
+
+    quickPicks.value = QuickPicks(
+      offlineSongs,
+      title: "Offline • Cached Songs",
+    );
+    middleContent.value = [
+      PlaylistContent(
+        title: "Offline Playlists",
+        playlistList: offlinePlaylists,
+      ),
+    ];
+    fixedContent.value = [];
+    isOfflineMode.value = true;
+    networkError.value = false;
+    isContentFetched.value = true;
+  }
+
+  Future<void> switchBackToOnlineHome() async {
+    isOfflineMode.value = false;
+    networkError.value = false;
+    if (_hasLoadedOnlineContent &&
+        (_onlineQuickPicks != null ||
+            _onlineMiddleContent.isNotEmpty ||
+            _onlineFixedContent.isNotEmpty)) {
+      if (_onlineQuickPicks != null) {
+        quickPicks.value = _onlineQuickPicks!;
+      }
+      middleContent.value = List.from(_onlineMiddleContent);
+      fixedContent.value = List.from(_onlineFixedContent);
+      isContentFetched.value = true;
+      return;
+    }
+    await loadContent();
   }
 
   @override
@@ -110,21 +254,32 @@ class HomeScreenController extends GetxController {
         final List middleContentData =
             homeScreenData.get("middleContent") ?? [];
         final List fixedContentData = homeScreenData.get("fixedContent") ?? [];
-        quickPicks.value = QuickPicks(
+        final loadedQuickPicks = QuickPicks(
             quickPicksData.map((e) => MediaItemBuilder.fromJson(e)).toList(),
             title: quickPicksType);
-        middleContent.value = middleContentData
+        final loadedMiddle = middleContentData
             .map((e) => e["type"] == "Album Content"
                 ? AlbumContent.fromJson(e)
                 : PlaylistContent.fromJson(e))
             .toList();
-        fixedContent.value = fixedContentData
+        final loadedFixed = fixedContentData
             .map((e) => e["type"] == "Album Content"
                 ? AlbumContent.fromJson(e)
                 : PlaylistContent.fromJson(e))
             .toList();
-        isContentFetched.value = true;
-        _prewarmHomeQuickPicks();
+
+        _onlineQuickPicks = loadedQuickPicks;
+        _onlineMiddleContent = List.from(loadedMiddle);
+        _onlineFixedContent = List.from(loadedFixed);
+        _hasLoadedOnlineContent = true;
+
+        if (!isOfflineMode.value) {
+          quickPicks.value = loadedQuickPicks;
+          middleContent.value = loadedMiddle;
+          fixedContent.value = loadedFixed;
+          isContentFetched.value = true;
+          _prewarmHomeQuickPicks();
+        }
         printINFO("Loaded from offline db");
         return true;
       }
@@ -254,27 +409,42 @@ class HomeScreenController extends GetxController {
       }
 
       if (nextQuickPicks != null) {
-        quickPicks.value = nextQuickPicks;
+        _onlineQuickPicks = nextQuickPicks;
       }
-      middleContent.value = parsedMiddle;
-      fixedContent.value = parsedFixed;
+      _onlineMiddleContent = List.from(parsedMiddle);
+      _onlineFixedContent = List.from(parsedFixed);
+      _hasLoadedOnlineContent = true;
 
-      isContentFetched.value = true;
-      _prewarmHomeQuickPicks();
+      if (!isOfflineMode.value) {
+        if (nextQuickPicks != null) {
+          quickPicks.value = nextQuickPicks;
+        }
+        middleContent.value = parsedMiddle;
+        fixedContent.value = parsedFixed;
+        isContentFetched.value = true;
+        _prewarmHomeQuickPicks();
+      }
 
-      // set home content last update time
-      await cachedHomeScreenData(updateAll: true);
+      // Persist online home snapshot even if user temporarily dipped offline while response finished
+      await cachedHomeScreenData(updateAll: true, forceOnlineSnapshot: true);
       await Hive.box("AppPrefs")
           .put("homeScreenDataTime", DateTime.now().millisecondsSinceEpoch);
     } on NetworkError catch (r) {
       printERROR("Home Content not loaded due to ${r.message}");
       await Future.delayed(const Duration(seconds: 1));
       if (!silent && !isContentFetched.value) {
-        networkError.value = true;
+        await switchToOfflineHome();
       }
     } catch (e, st) {
       printERROR("Home Content failed to load: $e\n$st");
       if (!silent && !isContentFetched.value) {
+        try {
+          final results = await Connectivity().checkConnectivity();
+          if (isResultsOffline(results)) {
+            await switchToOfflineHome();
+            return;
+          }
+        } catch (_) {}
         networkError.value = true;
       }
     }
@@ -438,9 +608,21 @@ class HomeScreenController extends GetxController {
   Future<void> cachedHomeScreenData({
     bool updateAll = false,
     bool updateQuickPicksNMiddleContent = false,
+    bool forceOnlineSnapshot = false,
   }) async {
+    if (isOfflineMode.value && !forceOnlineSnapshot) {
+      return;
+    }
+    final targetQuickPicks = forceOnlineSnapshot
+        ? (_onlineQuickPicks ?? quickPicks.value)
+        : quickPicks.value;
+    final targetMiddle =
+        forceOnlineSnapshot ? _onlineMiddleContent : middleContent.toList();
+    final targetFixed =
+        forceOnlineSnapshot ? _onlineFixedContent : fixedContent.toList();
+
     if (Get.find<SettingsScreenController>().cacheHomeScreenData.isFalse ||
-        quickPicks.value.songList.isEmpty) {
+        targetQuickPicks.songList.isEmpty) {
       return;
     }
 
@@ -450,18 +632,18 @@ class HomeScreenController extends GetxController {
 
     if (updateQuickPicksNMiddleContent) {
       await homeScreenData.putAll({
-        "quickPicksType": quickPicks.value.title,
-        "quickPicks": _getContentDataInJson(quickPicks.value.songList,
+        "quickPicksType": targetQuickPicks.title,
+        "quickPicks": _getContentDataInJson(targetQuickPicks.songList,
             isQuickPicks: true),
-        "middleContent": _getContentDataInJson(middleContent.toList()),
+        "middleContent": _getContentDataInJson(targetMiddle),
       });
     } else if (updateAll) {
       await homeScreenData.putAll({
-        "quickPicksType": quickPicks.value.title,
-        "quickPicks": _getContentDataInJson(quickPicks.value.songList,
+        "quickPicksType": targetQuickPicks.title,
+        "quickPicks": _getContentDataInJson(targetQuickPicks.songList,
             isQuickPicks: true),
-        "middleContent": _getContentDataInJson(middleContent.toList()),
-        "fixedContent": _getContentDataInJson(fixedContent.toList())
+        "middleContent": _getContentDataInJson(targetMiddle),
+        "fixedContent": _getContentDataInJson(targetFixed)
       });
     }
 
@@ -494,7 +676,16 @@ class HomeScreenController extends GetxController {
   }
 
   @override
+  void onClose() {
+    _connectivitySub?.cancel();
+    _songsCacheWatchSub?.cancel();
+    super.onClose();
+  }
+
+  @override
   void dispose() {
+    _connectivitySub?.cancel();
+    _songsCacheWatchSub?.cancel();
     disposeDetachedScrollControllers(disposeAll: true);
     super.dispose();
   }

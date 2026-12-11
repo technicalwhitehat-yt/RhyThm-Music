@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'package:audio_service/audio_service.dart';
 import 'package:hive/hive.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../models/media_Item_builder.dart';
 import '../utils/helper.dart';
 import 'permission_service.dart';
 import 'stream_proxy.dart';
@@ -275,22 +277,28 @@ class SmartAudioCacheManager {
   factory SmartAudioCacheManager() => _instance;
   SmartAudioCacheManager._internal();
 
+  static void Function(String songId)? onCacheRegistered;
+
   static const String boxName = 'SmartCacheMetadata';
   static const String statsBoxName = 'SongPlayStats';
   static const int defaultMaxCacheMb = 3000; // Up to 3.0 GB when storage allows
   static const int defaultMaxInactiveDays = 60;
 
   Directory? _cacheDir;
+  String? _supportDirPath;
   bool _initialized = false;
   Future<void>? _activeEviction;
   bool _evictionPendingRerun = false;
+  final Set<String> _inFlightThumbDownloads = {};
 
   bool get isInitialized => _initialized;
+  String? get supportDirPath => _supportDirPath;
 
   Future<void> init({Directory? overrideBaseDir, bool forceReinit = false}) async {
     if (_initialized && !forceReinit) return;
     try {
       final baseDir = overrideBaseDir ?? await getApplicationSupportDirectory();
+      _supportDirPath = baseDir.path;
       _cacheDir = Directory('${baseDir.path}/smart_audio_cache');
       if (!await _cacheDir!.exists()) {
         await _cacheDir!.create(recursive: true);
@@ -501,6 +509,321 @@ class SmartAudioCacheManager {
     return count;
   }
 
+  List<String> _extractThumbUrls(String songId, Map<String, dynamic>? songMap) {
+    final List<String> urls = [];
+    final rawThumbs = songMap?['thumbnails'];
+    if (rawThumbs is List) {
+      for (final t in rawThumbs) {
+        if (t is Map) {
+          final u = t['url']?.toString().trim();
+          if (u != null && u.startsWith('http') && !urls.contains(u)) {
+            urls.add(u);
+          }
+        }
+      }
+    }
+    final ytFallback = 'https://img.youtube.com/vi/$songId/hqdefault.jpg';
+    if (!urls.contains(ytFallback)) urls.add(ytFallback);
+    return urls;
+  }
+
+  /// Downloads and stores `<supportDir>/thumbnails/<songId>.png` locally for offline artwork.
+  Future<String?> cacheThumbnailLocally(
+    String songId, {
+    List<String> candidateUrls = const [],
+  }) async {
+    final dirPath = _supportDirPath;
+    if (dirPath == null || dirPath.isEmpty || songId.isEmpty) return null;
+    final thumbFile = File('$dirPath/thumbnails/$songId.png');
+    try {
+      if (await thumbFile.exists() && await thumbFile.length() > 100) {
+        return thumbFile.path;
+      }
+    } catch (_) {}
+
+    if (_inFlightThumbDownloads.contains(songId)) return null;
+    _inFlightThumbDownloads.add(songId);
+    HttpClient? client;
+    try {
+      final thumbDir = Directory('$dirPath/thumbnails');
+      if (!await thumbDir.exists()) {
+        await thumbDir.create(recursive: true);
+      }
+
+      final urlsToTry = <String>[
+        ...candidateUrls.where((u) => u.startsWith('http')),
+        if (!candidateUrls.contains('https://img.youtube.com/vi/$songId/hqdefault.jpg'))
+          'https://img.youtube.com/vi/$songId/hqdefault.jpg',
+      ];
+
+      client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 6);
+      for (final rawUrl in urlsToTry) {
+        try {
+          final req = await client.getUrl(Uri.parse(rawUrl));
+          req.headers.set(HttpHeaders.userAgentHeader, 'Mozilla/5.0');
+          final res = await req.close().timeout(const Duration(seconds: 8));
+          if (res.statusCode == HttpStatus.ok) {
+            final builder = BytesBuilder(copy: false);
+            await for (final chunk in res) {
+              builder.add(chunk);
+            }
+            final bytes = builder.takeBytes();
+            if (bytes.length > 100) {
+              final tmp = File('${thumbFile.path}.tmp');
+              await tmp.writeAsBytes(bytes, flush: true);
+              await tmp.rename(thumbFile.path);
+              return thumbFile.path;
+            }
+          } else {
+            await res.drain();
+          }
+        } catch (_) {}
+      }
+    } catch (_) {
+    } finally {
+      _inFlightThumbDownloads.remove(songId);
+      try {
+        client?.close(force: true);
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Collects all locally cached or downloaded songs sorted with Favorites & top plays first.
+  List<MediaItem> getOfflinePlayableSongs({String? excludeSongId}) {
+    final Map<String, MediaItem> uniqueSongs = {};
+
+    MediaItem? safeParse(dynamic raw) {
+      try {
+        return MediaItemBuilder.fromJson(raw);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    try {
+      if (Hive.isBoxOpen('SongsCache')) {
+        for (final raw in Hive.box('SongsCache').values) {
+          final item = safeParse(raw);
+          if (item == null || item.id.isEmpty || item.id == excludeSongId) {
+            continue;
+          }
+          final isFileUrl =
+              (item.extras?['url']?.toString().startsWith('file://') ?? false);
+          if (isSongLocallyCachedSync(item.id) || isFileUrl) {
+            uniqueSongs[item.id] = item;
+          }
+        }
+      }
+      if (Hive.isBoxOpen('SongDownloads')) {
+        for (final raw in Hive.box('SongDownloads').values) {
+          final item = safeParse(raw);
+          if (item == null || item.id.isEmpty || item.id == excludeSongId) {
+            continue;
+          }
+          uniqueSongs.putIfAbsent(item.id, () => item);
+        }
+      }
+    } catch (_) {}
+
+    final list = uniqueSongs.values.toList();
+    list.sort((a, b) {
+      final aFav =
+          Hive.isBoxOpen('LIBFAV') && Hive.box('LIBFAV').containsKey(a.id);
+      final bFav =
+          Hive.isBoxOpen('LIBFAV') && Hive.box('LIBFAV').containsKey(b.id);
+      if (aFav != bFav) return bFav ? 1 : -1;
+
+      int aPlays = 0;
+      int bPlays = 0;
+      if (Hive.isBoxOpen(statsBoxName)) {
+        final stats = Hive.box(statsBoxName);
+        aPlays = (stats.get(a.id) as int?) ?? 0;
+        bPlays = (stats.get(b.id) as int?) ?? 0;
+      }
+      return bPlays.compareTo(aPlays);
+    });
+    return list;
+  }
+
+  Map<String, dynamic>? _findExistingSongMetadata(String songId) {
+    if (Hive.isBoxOpen('SongsCache')) {
+      final raw = Hive.box('SongsCache').get(songId);
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+    }
+    if (Hive.isBoxOpen('LIBFAV')) {
+      final raw = Hive.box('LIBFAV').get(songId);
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+    }
+    if (Hive.isBoxOpen('LIBRP')) {
+      final box = Hive.box('LIBRP');
+      for (final raw in box.values) {
+        if (raw is Map && raw['videoId'] == songId) {
+          return Map<String, dynamic>.from(raw);
+        }
+      }
+    }
+    return null;
+  }
+
+  Map<String, dynamic> _buildValidSongsCacheEntry({
+    required String songId,
+    required String filePath,
+    String? title,
+    String? artist,
+    Map<String, dynamic>? mediaItemJson,
+  }) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final existing = mediaItemJson != null
+        ? Map<String, dynamic>.from(mediaItemJson)
+        : _findExistingSongMetadata(songId);
+
+    final resolvedTitle = (title != null && title.trim().isNotEmpty && title != 'null')
+        ? title.trim()
+        : (existing?['title']?.toString().trim().isNotEmpty == true
+            ? existing!['title'].toString().trim()
+            : songId);
+
+    List<Map<String, dynamic>> resolvedArtists = [];
+    final rawArtists = existing?['artists'];
+    if (rawArtists is List && rawArtists.isNotEmpty) {
+      resolvedArtists = rawArtists
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } else if (artist != null && artist.trim().isNotEmpty && artist != 'null') {
+      resolvedArtists = [
+        {'name': artist.trim()}
+      ];
+    }
+
+    List<Map<String, dynamic>> resolvedThumbs = [];
+    final rawThumbs = existing?['thumbnails'];
+    if (rawThumbs is List &&
+        rawThumbs.isNotEmpty &&
+        rawThumbs[0] is Map &&
+        (rawThumbs[0]['url']?.toString().isNotEmpty ?? false)) {
+      resolvedThumbs = rawThumbs
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } else {
+      resolvedThumbs = [
+        {'url': 'https://img.youtube.com/vi/$songId/hqdefault.jpg'}
+      ];
+    }
+
+    final int itag = filePath.endsWith('.webm') ? 251 : 140;
+    return {
+      ...?existing,
+      'videoId': songId,
+      'title': resolvedTitle,
+      if (resolvedArtists.isNotEmpty) 'artists': resolvedArtists,
+      'thumbnails': resolvedThumbs,
+      'date': existing?['date'] ?? now,
+      'url': 'file://$filePath',
+      'streamInfo': [
+        true,
+        {'url': 'file://$filePath', 'itag': itag}
+      ],
+    };
+  }
+
+  Future<void> upsertCachedSongMetadata(Map<String, dynamic> mediaItemJson) async {
+    try {
+      final songId = mediaItemJson['videoId']?.toString();
+      if (songId == null || songId.isEmpty) return;
+      if (!_initialized) await init();
+      final cachedPath = await getCachedAudioPath(songId);
+      if (cachedPath == null) return;
+      if (!Hive.isBoxOpen('SongsCache')) return;
+
+      final entry = _buildValidSongsCacheEntry(
+        songId: songId,
+        filePath: cachedPath,
+        mediaItemJson: mediaItemJson,
+      );
+      await Hive.box('SongsCache').put(songId, entry);
+
+      if (Hive.isBoxOpen(boxName)) {
+        final meta = Hive.box(boxName).get(songId);
+        if (meta is Map) {
+          final updated = Map<String, dynamic>.from(meta);
+          updated['title'] = entry['title'];
+          final artists = entry['artists'];
+          if (artists is List && artists.isNotEmpty && artists[0] is Map) {
+            updated['artist'] = artists
+                .whereType<Map>()
+                .map((e) => e['name']?.toString() ?? '')
+                .where((s) => s.isNotEmpty)
+                .join(', ');
+          }
+          await Hive.box(boxName).put(songId, updated);
+        }
+      }
+      onCacheRegistered?.call(songId);
+      cacheThumbnailLocally(
+        songId,
+        candidateUrls: _extractThumbUrls(songId, entry),
+      ).catchError((_) => null);
+    } catch (_) {}
+  }
+
+  /// Ensures every file present in SmartCacheMetadata has a valid MediaItemBuilder-
+  /// compatible entry in `SongsCache` so it appears cleanly in Playlists -> Cached / Offline.
+  Future<int> repairSongsCacheFromMetadata() async {
+    int repaired = 0;
+    try {
+      if (!_initialized) await init();
+      if (!Hive.isBoxOpen(boxName) || !Hive.isBoxOpen('SongsCache')) return 0;
+
+      final metaBox = Hive.box(boxName);
+      final songsCacheBox = Hive.box('SongsCache');
+      for (final key in metaBox.keys.toList()) {
+        final meta = metaBox.get(key);
+        if (meta is! Map) continue;
+        final songId = meta['songId']?.toString() ?? key.toString();
+        final filePath = meta['filePath']?.toString();
+        if (songId.isEmpty || filePath == null || !await File(filePath).exists()) {
+          continue;
+        }
+        final existing = songsCacheBox.get(songId);
+        final bool needsRepair = existing is! Map ||
+            existing['videoId'] == null ||
+            existing['title'] == null ||
+            existing['thumbnails'] is! List ||
+            (existing['thumbnails'] as List).isEmpty;
+        if (needsRepair) {
+          final valid = _buildValidSongsCacheEntry(
+            songId: songId,
+            filePath: filePath,
+            title: meta['title']?.toString(),
+            artist: meta['artist']?.toString(),
+          );
+          await songsCacheBox.put(songId, valid);
+          cacheThumbnailLocally(
+            songId,
+            candidateUrls: _extractThumbUrls(songId, valid),
+          ).catchError((_) => null);
+          repaired++;
+        } else {
+          // Ensure missing local thumbnail for already-cached tracks is fetched lazily
+          cacheThumbnailLocally(
+            songId,
+            candidateUrls: _extractThumbUrls(
+              songId,
+              Map<String, dynamic>.from(existing),
+            ),
+          ).catchError((_) => null);
+        }
+      }
+    } catch (e) {
+      printERROR('[SmartAudioCache] Error repairing SongsCache metadata: $e');
+    }
+    return repaired;
+  }
+
   Future<void> registerCachedFile({
     required String songId,
     required String filePath,
@@ -508,6 +831,7 @@ class SmartAudioCacheManager {
     String? title,
     String? artist,
     bool? isFavorite,
+    Map<String, dynamic>? mediaItemJson,
   }) async {
     try {
       if (!_initialized) await init();
@@ -518,6 +842,16 @@ class SmartAudioCacheManager {
 
       final actualSize = sizeBytes ?? await file.length();
       if (actualSize < 1024) return;
+
+      final validSongsEntry = Hive.isBoxOpen('SongsCache')
+          ? _buildValidSongsCacheEntry(
+              songId: songId,
+              filePath: filePath,
+              title: title,
+              artist: artist,
+              mediaItemJson: mediaItemJson,
+            )
+          : null;
 
       final box = Hive.box(boxName);
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -531,6 +865,19 @@ class SmartAudioCacheManager {
           ((existing is Map && existing['isFavorite'] == true) ||
               (Hive.isBoxOpen('LIBFAV') && Hive.box('LIBFAV').containsKey(songId)));
 
+      final resolvedTitle = (title != null && title.isNotEmpty && title != 'null')
+          ? title
+          : validSongsEntry?['title']?.toString();
+      final resolvedArtist = (artist != null && artist.isNotEmpty && artist != 'null')
+          ? artist
+          : (validSongsEntry?['artists'] is List && (validSongsEntry!['artists'] as List).isNotEmpty
+              ? (validSongsEntry['artists'] as List)
+                  .whereType<Map>()
+                  .map((e) => e['name']?.toString() ?? '')
+                  .where((s) => s.isNotEmpty)
+                  .join(', ')
+              : null);
+
       final entry = {
         'songId': songId,
         'filePath': filePath,
@@ -539,23 +886,24 @@ class SmartAudioCacheManager {
         'cachedDateMs': now,
         'playCount': existingPlayCount,
         'isFavorite': favStatus,
-        'title': title,
-        'artist': artist,
+        'title': resolvedTitle,
+        'artist': resolvedArtist,
       };
 
       await box.put(songId, entry);
 
-      if (Hive.isBoxOpen('SongsCache')) {
-        Hive.box('SongsCache').put(songId, {
-          'id': songId,
-          'title': title,
-          'artist': artist,
-          'streamInfo': [true, {'url': 'file://$filePath', 'itag': 140}],
-        });
+      if (validSongsEntry != null && Hive.isBoxOpen('SongsCache')) {
+        await Hive.box('SongsCache').put(songId, validSongsEntry);
       }
 
       printINFO(
-          '[SmartAudioCache] Cached "$title" ($songId, ${(actualSize / (1024 * 1024)).toStringAsFixed(2)} MB, plays: $existingPlayCount, fav: $favStatus)');
+          '[SmartAudioCache] Cached "$resolvedTitle" ($songId, ${(actualSize / (1024 * 1024)).toStringAsFixed(2)} MB, plays: $existingPlayCount, fav: $favStatus)');
+
+      onCacheRegistered?.call(songId);
+      cacheThumbnailLocally(
+        songId,
+        candidateUrls: _extractThumbUrls(songId, validSongsEntry),
+      ).catchError((_) => null);
 
       runEvictionPolicy().catchError((e) {
         printERROR('[SmartAudioCache] Eviction policy error: $e');

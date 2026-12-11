@@ -535,6 +535,8 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
     try {
       final current = mediaItem.value;
       if (current == null || current.id != cachedSongId) return;
+      await SmartAudioCacheManager()
+          .upsertCachedSongMetadata(MediaItemBuilder.toJson(current));
       if (!_player.playing || isSongLoading || _isSeekInProgress || loopModeEnabled) {
         return;
       }
@@ -819,28 +821,57 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
   }
 
   int _getNextSongIndex() {
-    if (shuffleModeEnabled) {
-      if (currentShuffleIndex + 1 >= shuffledQueue.length) {
-        shuffledQueue.shuffle();
-        currentShuffleIndex = 0;
-      } else {
-        currentShuffleIndex += 1;
+    if (queue.value.isEmpty) return 0;
+
+    if (shuffleModeEnabled && shuffledQueue.isNotEmpty) {
+      final int maxSteps = shuffledQueue.length;
+      for (int step = 0; step < maxSteps; step++) {
+        if (currentShuffleIndex + 1 >= shuffledQueue.length) {
+          shuffledQueue.shuffle();
+          currentShuffleIndex = 0;
+        } else {
+          currentShuffleIndex += 1;
+        }
+        final candidateIdx = queue.value
+            .indexWhere((item) => item.id == shuffledQueue[currentShuffleIndex]);
+        if (candidateIdx == -1 || candidateIdx == currentIndex) continue;
+        if (!_isDeviceOffline ||
+            SmartAudioCacheManager()
+                .isSongLocallyCachedSync(queue.value[candidateIdx].id)) {
+          return candidateIdx;
+        }
       }
-      return queue.value
-          .indexWhere((item) => item.id == shuffledQueue[currentShuffleIndex]);
+      return currentIndex;
     }
 
     if (queue.value.length > currentIndex + 1) {
       if (_isDeviceOffline) {
         for (int i = currentIndex + 1; i < queue.value.length; i++) {
-          if (SmartAudioCacheManager().isSongLocallyCachedSync(queue.value[i].id)) {
+          if (SmartAudioCacheManager()
+              .isSongLocallyCachedSync(queue.value[i].id)) {
+            return i;
+          }
+        }
+        // Wrap around to earlier cached songs in queue when offline
+        for (int i = 0; i < currentIndex; i++) {
+          if (SmartAudioCacheManager()
+              .isSongLocallyCachedSync(queue.value[i].id)) {
             return i;
           }
         }
         return currentIndex;
       }
       return currentIndex + 1;
-    } else if (queueLoopModeEnabled) {
+    } else if (queueLoopModeEnabled || _isDeviceOffline) {
+      if (_isDeviceOffline) {
+        for (int i = 0; i < currentIndex; i++) {
+          if (SmartAudioCacheManager()
+              .isSongLocallyCachedSync(queue.value[i].id)) {
+            return i;
+          }
+        }
+        return currentIndex;
+      }
       return 0;
     } else {
       return currentIndex;
@@ -1208,18 +1239,39 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
   }
 
   int _getPrevSongIndex() {
-    if (shuffleModeEnabled) {
-      if (currentShuffleIndex - 1 < 0) {
-        shuffledQueue.shuffle();
-        currentShuffleIndex = shuffledQueue.length - 1;
-      } else {
-        currentShuffleIndex -= 1;
+    if (queue.value.isEmpty) return 0;
+
+    if (shuffleModeEnabled && shuffledQueue.isNotEmpty) {
+      final int maxSteps = shuffledQueue.length;
+      for (int step = 0; step < maxSteps; step++) {
+        if (currentShuffleIndex - 1 < 0) {
+          shuffledQueue.shuffle();
+          currentShuffleIndex = shuffledQueue.length - 1;
+        } else {
+          currentShuffleIndex -= 1;
+        }
+        final candidateIdx = queue.value
+            .indexWhere((item) => item.id == shuffledQueue[currentShuffleIndex]);
+        if (candidateIdx == -1 || candidateIdx == currentIndex) continue;
+        if (!_isDeviceOffline ||
+            SmartAudioCacheManager()
+                .isSongLocallyCachedSync(queue.value[candidateIdx].id)) {
+          return candidateIdx;
+        }
       }
-      return queue.value
-          .indexWhere((item) => item.id == shuffledQueue[currentShuffleIndex]);
+      return currentIndex;
     }
 
     if (currentIndex - 1 >= 0) {
+      if (_isDeviceOffline) {
+        for (int i = currentIndex - 1; i >= 0; i--) {
+          if (SmartAudioCacheManager()
+              .isSongLocallyCachedSync(queue.value[i].id)) {
+            return i;
+          }
+        }
+        return currentIndex;
+      }
       return currentIndex - 1;
     } else {
       return currentIndex;
@@ -1228,8 +1280,22 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
   @override
   Future<void> skipToNext() async {
-    final index = _getNextSongIndex();
-    if (index != currentIndex) {
+    int index = _getNextSongIndex();
+    if (index == currentIndex && _isDeviceOffline) {
+      final currentId = (currentIndex >= 0 && currentIndex < queue.value.length)
+          ? queue.value[currentIndex].id
+          : mediaItem.value?.id;
+      final existingIds = queue.value.map((e) => e.id).toSet();
+      final additional = SmartAudioCacheManager()
+          .getOfflinePlayableSongs(excludeSongId: currentId)
+          .where((s) => !existingIds.contains(s.id))
+          .toList();
+      if (additional.isNotEmpty) {
+        await addQueueItems(additional);
+        index = _getNextSongIndex();
+      }
+    }
+    if (index != currentIndex && index >= 0 && index < queue.value.length) {
       await customAction("playByIndex", {'index': index});
     } else {
       _player.seek(Duration.zero);
@@ -1509,7 +1575,9 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
         currentIndex = 0;
         mediaItem.add(currMed);
-        queue.add([currMed]);
+        if (queue.value.isEmpty || queue.value.first.id != currMed.id) {
+          queue.add([currMed]);
+        }
         final streamInfo = (await futureStreamInfo);
         trace.markResolutionEnd(
           cacheHit: isCached,
