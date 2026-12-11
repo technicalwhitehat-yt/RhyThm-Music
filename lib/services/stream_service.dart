@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:hive/hive.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import 'client_gate_tracker.dart';
@@ -130,6 +131,32 @@ const _kIOS = _YTClient(
   needsSigDecode: false,
 );
 
+const _kANDROID = _YTClient(
+  name: 'ANDROID',
+  version: '20.10.38',
+  clientId: '3',
+  userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip',
+  osName: 'Android',
+  osVersion: '11',
+  needsNTransform: false,
+  needsSigDecode: false,
+);
+
+const _kANDROID_VR = _YTClient(
+  name: 'ANDROID_VR',
+  version: '1.65.10',
+  clientId: '28',
+  userAgent:
+      'com.google.android.apps.youtube.vr.oculus/1.65.10 '
+      '(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+  osName: 'Android',
+  osVersion: '12L',
+  deviceMake: 'Oculus',
+  deviceModel: 'Quest 3',
+  needsNTransform: false,
+  needsSigDecode: false,
+);
+
 // ---- StreamProvider (main public class) ------------------------------------
 
 class StreamProvider {
@@ -215,63 +242,202 @@ class StreamProvider {
     ..idleTimeout = const Duration(seconds: 30)
     ..maxConnectionsPerHost = 6;
 
-  /// Multi-tier playback stream resolver
-  /// Step 1: PRIMARY ROCK-SOLID — YoutubeExplode androidSdkless (0.6-2s, returns unthrottled itag 18 past 1MB wall + adaptive streams).
-  /// Step 2: FAST IOS FALLBACK — Direct IOS client (for tracks missing from androidSdkless).
-  /// Step 3: ALT CLIENTS (when bypassPrimary=true: android/tv, VISIONOS, TV_TIZEN).
-  /// Step 4: PIPED EMERGENCY FALLBACK (parallel race).
-  /// Step 5: COUNTERPART RESOLUTION — Ratebypass itag 18 video stream for blocked tracks.
+  static String? _visitorData;
+  static int _visitorExpiryMs = 0;
+  static Future<String?>? _visitorFetchInFlight;
+
+  /// Pre-warms YouTube Music visitor identity & PipePipe decoder at startup.
+  static void warmup() {
+    NParamDecoder.warmup();
+    ensureVisitorData();
+  }
+
+  /// Ensures a valid YouTube Music VISITOR_DATA token is available.
+  /// Passing this in VISIONOS / TVHTML5 /player requests eliminates LOGIN_REQUIRED
+  /// walls and preserves seekability past 1 MB.
+  static Future<String?> ensureVisitorData({bool forceRefresh = false}) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!forceRefresh && _visitorData != null && nowMs < _visitorExpiryMs) {
+      return _visitorData;
+    }
+
+    if (!forceRefresh && Hive.isBoxOpen('AppPrefs')) {
+      final stored = Hive.box('AppPrefs').get('visitorId');
+      if (stored is Map && stored['id'] != null) {
+        final id = stored['id'].toString();
+        if (id.isNotEmpty) {
+          _visitorData = id;
+          _visitorExpiryMs = nowMs + 30 * 60 * 1000;
+          return id;
+        }
+      }
+    }
+
+    if (!forceRefresh && _visitorFetchInFlight != null) {
+      return _visitorFetchInFlight;
+    }
+
+    final future = _fetchFreshVisitorData();
+    _visitorFetchInFlight = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_visitorFetchInFlight, future)) {
+        _visitorFetchInFlight = null;
+      }
+    }
+  }
+
+  /// Fetches a brand-new visitor identity after a bot/stream wall (Flow reroll).
+  static Future<String?> rerollVisitorData() =>
+      ensureVisitorData(forceRefresh: true);
+
+  static Future<String?> _fetchFreshVisitorData() async {
+    try {
+      final req = await _sharedLadderHttpClient
+          .getUrl(Uri.parse('https://music.youtube.com/'))
+          .timeout(const Duration(seconds: 4));
+      req.headers.set(
+        HttpHeaders.userAgentHeader,
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      );
+      req.headers.set(HttpHeaders.cookieHeader, 'CONSENT=YES+1');
+      final res = await req.close().timeout(const Duration(seconds: 4));
+      final html = await res.transform(utf8.decoder).join();
+      final match = RegExp(r'ytcfg\.set\s*\(\s*({.+?})\s*\)\s*;').firstMatch(html);
+      if (match != null) {
+        final ytcfg = jsonDecode(match.group(1)!) as Map<String, dynamic>;
+        final id = ytcfg['VISITOR_DATA']?.toString();
+        if (id != null && id.isNotEmpty) {
+          _visitorData = id;
+          _visitorExpiryMs =
+              DateTime.now().millisecondsSinceEpoch + 30 * 60 * 1000;
+          if (Hive.isBoxOpen('AppPrefs')) {
+            Hive.box('AppPrefs').put('visitorId', {
+              'id': id,
+              'exp': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 2592000,
+            });
+          }
+          return id;
+        }
+      }
+    } catch (_) {}
+    return _visitorData;
+  }
+
+  /// Races direct clients in parallel and returns the first playable result.
+  /// Prefers a stream with ratebypass / itag 18 when available from mobile clients.
+  static Future<StreamProvider?> _raceDirectClients(
+    String videoId,
+    List<_YTClient> clients, {
+    String? visitorData,
+  }) async {
+    final active = clients.where((c) => !ClientGateTracker.isGated(c.name)).toList();
+    if (active.isEmpty) return null;
+
+    final completer = Completer<StreamProvider?>();
+    int pending = active.length;
+
+    for (final client in active) {
+      _tryOneClient(videoId, client, visitorData: visitorData).then((res) {
+        if (res != null && res.validAudioFormats.isNotEmpty && !completer.isCompleted) {
+          completer.complete(res);
+          return;
+        }
+        pending--;
+        if (pending <= 0 && !completer.isCompleted) {
+          completer.complete(null);
+        }
+      }).catchError((_) {
+        pending--;
+        if (pending <= 0 && !completer.isCompleted) {
+          completer.complete(null);
+        }
+      });
+    }
+
+    return completer.future.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () => null,
+    );
+  }
+
+  /// Multi-tier fast & seekable playback stream resolver:
+  /// Step 1: VISIONOS with YouTube Music visitorData (~150-250ms, full 206 seekability).
+  /// Step 2: TV_TIZEN (signed + n-transformed, full 206 seekability).
+  /// Step 3: Parallel direct race (ANDROID, IOS, ANDROID_VR) — no YoutubeExplode 4K probe overhead.
+  /// Step 4: Emergency fallbacks: YoutubeExplode -> Piped -> Counterpart.
   static Future<StreamProvider?> _walkLadder(
     String videoId, {
     bool bypassPrimary = false,
   }) async {
-    // --- Step 1: PRIMARY androidSdkless (provides full-track ratebypass tag 18 without 1MB 403 wall) ---
-    if (!bypassPrimary) {
-      final sdkless = await _fetchYoutubeExplodeFallback(
+    String? visitorData = bypassPrimary
+        ? await rerollVisitorData()
+        : await ensureVisitorData();
+
+    if (!bypassPrimary && !ClientGateTracker.isGated(_kVISIONOS.name)) {
+      var vision = await _tryOneClient(
         videoId,
-        primaryClient: YoutubeApiClient.androidSdkless,
-        includeTvFallback: false,
+        _kVISIONOS,
+        visitorData: visitorData,
+        retryTimeoutOnce: true,
       );
-      if (sdkless != null && sdkless.isNotEmpty) {
-        final provider = StreamProvider(
-          playable: true,
-          statusMSG: 'OK',
-          audioFormats: sdkless,
+      if (vision == null) {
+        // If visitor identity caused LOGIN_REQUIRED/gate, reroll once and retry VISIONOS
+        visitorData = await rerollVisitorData();
+        vision = await _tryOneClient(
+          videoId,
+          _kVISIONOS,
+          visitorData: visitorData,
         );
-        if (provider.validAudioFormats.isNotEmpty) return provider;
+      }
+      if (vision != null && vision.validAudioFormats.isNotEmpty) return vision;
+    }
+
+    // --- Step 2: TV_TIZEN (full-track seekable fallback) ---
+    final tizen = await _tryTizenClient(videoId, visitorData: visitorData);
+    if (tizen != null && tizen.validAudioFormats.isNotEmpty) return tizen;
+
+    if (bypassPrimary && !ClientGateTracker.isGated(_kVISIONOS.name)) {
+      final visionFresh = await _tryOneClient(
+        videoId,
+        _kVISIONOS,
+        visitorData: visitorData,
+      );
+      if (visionFresh != null && visionFresh.validAudioFormats.isNotEmpty) {
+        return visionFresh;
       }
     }
 
-    // --- Step 2: ALT YOUTUBE EXPLODE (android / tv watchpage fallback) ---
-    final altExplode = await _fetchYoutubeExplodeFallback(
+    // --- Step 3: Parallel direct InnerTube mobile clients (~200-350ms) ---
+    final directRace = await _raceDirectClients(
       videoId,
-      primaryClient: YoutubeApiClient.android,
+      const [_kANDROID, _kANDROID_VR, _kIOS],
+      visitorData: visitorData,
+    );
+    if (directRace != null && directRace.validAudioFormats.isNotEmpty) {
+      return directRace;
+    }
+
+    // --- Step 4: YoutubeExplode fallback ---
+    final explode = await _fetchYoutubeExplodeFallback(
+      videoId,
+      primaryClient: bypassPrimary
+          ? YoutubeApiClient.android
+          : YoutubeApiClient.androidSdkless,
       includeTvFallback: bypassPrimary,
     );
-    if (altExplode != null && altExplode.isNotEmpty) {
+    if (explode != null && explode.isNotEmpty) {
       final provider = StreamProvider(
         playable: true,
         statusMSG: 'OK',
-        audioFormats: altExplode,
+        audioFormats: explode,
       );
       if (provider.validAudioFormats.isNotEmpty) return provider;
     }
 
-    // --- Step 3: FAST IOS / VISIONOS / TV_TIZEN ---
-    if (!ClientGateTracker.isGated(_kIOS.name)) {
-      final ios = await _tryOneClient(videoId, _kIOS);
-      if (ios != null && ios.validAudioFormats.isNotEmpty) return ios;
-    }
-
-    if (!ClientGateTracker.isGated(_kVISIONOS.name)) {
-      final vision = await _tryOneClient(videoId, _kVISIONOS);
-      if (vision != null && vision.validAudioFormats.isNotEmpty) return vision;
-    }
-
-    final tizen = await _tryTizenClient(videoId);
-    if (tizen != null && tizen.validAudioFormats.isNotEmpty) return tizen;
-
-    // --- Step 4: PIPED EMERGENCY FALLBACK ---
+    // --- Step 5: PIPED EMERGENCY FALLBACK ---
     final piped = await _fetchPipedFallback(videoId);
     if (piped != null && piped.isNotEmpty) {
       final provider = StreamProvider(
@@ -282,7 +448,7 @@ class StreamProvider {
       if (provider.validAudioFormats.isNotEmpty) return provider;
     }
 
-    // --- Step 5: COUNTERPART RESOLUTION (Last resort when exact ID fails) ---
+    // --- Step 6: COUNTERPART RESOLUTION ---
     final counterpart = await fetchCounterpart(videoId);
     if (counterpart != null && counterpart.validAudioFormats.isNotEmpty) {
       return counterpart;
@@ -295,13 +461,18 @@ class StreamProvider {
   static Future<StreamProvider?> _tryOneClient(
     String videoId,
     _YTClient client, {
+    String? visitorData,
     bool retryTimeoutOnce = false,
   }) async {
     Map<String, dynamic>? json;
 
     Future<Map<String, dynamic>?> doRequest() async {
       try {
-        final body = _buildRequestBody(videoId, client);
+        final body = _buildRequestBody(
+          videoId,
+          client,
+          visitorData: visitorData,
+        );
         final uri = Uri.parse(
             'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
         final req = await _sharedLadderHttpClient
@@ -312,6 +483,9 @@ class StreamProvider {
         req.headers.set('X-YouTube-Client-Name', client.clientId);
         req.headers.set('X-YouTube-Client-Version', client.version);
         req.headers.set('Origin', 'https://www.youtube.com');
+        if (visitorData != null && visitorData.isNotEmpty) {
+          req.headers.set('X-Goog-Visitor-Id', visitorData);
+        }
         req.write(jsonEncode(body));
 
         final res = await req
@@ -444,7 +618,10 @@ class StreamProvider {
   }
 
   /// TV_TIZEN resolver (Flow's TizenStreamResolver) — used when VISIONOS gated
-  static Future<StreamProvider?> _tryTizenClient(String videoId) async {
+  static Future<StreamProvider?> _tryTizenClient(
+    String videoId, {
+    String? visitorData,
+  }) async {
     if (ClientGateTracker.isGated(_kTV_TIZEN.name)) return null;
 
     // Get signature timestamp from PipePipe (required for TV_TIZEN)
@@ -452,7 +629,12 @@ class StreamProvider {
     if (sts == null) return null;
 
     try {
-      final body = _buildRequestBody(videoId, _kTV_TIZEN, signatureTimestamp: sts);
+      final body = _buildRequestBody(
+        videoId,
+        _kTV_TIZEN,
+        signatureTimestamp: sts,
+        visitorData: visitorData,
+      );
       final uri = Uri.parse(
           'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
       final req = await _sharedLadderHttpClient
@@ -463,6 +645,9 @@ class StreamProvider {
       req.headers.set('X-YouTube-Client-Name', _kTV_TIZEN.clientId);
       req.headers.set('X-YouTube-Client-Version', _kTV_TIZEN.version);
       req.headers.set('Origin', 'https://www.youtube.com');
+      if (visitorData != null && visitorData.isNotEmpty) {
+        req.headers.set('X-Goog-Visitor-Id', visitorData);
+      }
       req.write(jsonEncode(body));
 
       final res =
@@ -583,6 +768,7 @@ class StreamProvider {
     String videoId,
     _YTClient client, {
     int? signatureTimestamp,
+    String? visitorData,
   }) {
     final clientContext = <String, dynamic>{
       'clientName': client.name,
@@ -591,6 +777,9 @@ class StreamProvider {
       'gl': 'US',
       'utcOffsetMinutes': 0,
     };
+    if (visitorData != null && visitorData.isNotEmpty) {
+      clientContext['visitorData'] = visitorData;
+    }
     if (client.osName != null) clientContext['osName'] = client.osName;
     if (client.osVersion != null) clientContext['osVersion'] = client.osVersion;
     if (client.deviceMake != null) clientContext['deviceMake'] = client.deviceMake;
@@ -818,12 +1007,38 @@ class StreamProvider {
 
   // ---- Audio format selectors -----------------------------------------------
 
+  static bool isUnwalledAudioOnlyClient(String url) =>
+      url.contains('c=VISIONOS') || url.contains('c=TVHTML5');
+
   Audio? get highestQualityAudio {
     final valid = validAudioFormats;
     if (valid.isEmpty) return null;
 
-    // Prefer unthrottled itag 18 / ratebypass=yes first: unattested adaptive formats (140/251)
-    // hit YouTube GVS's 1 MB PoToken 403 wall; ExoPlayer decodes only the AAC track when no video surface exists.
+    // On VISIONOS / TVHTML5, audio-only adaptive streams (140/251) seek cleanly past 1 MB
+    // and are 3-5x smaller than muxed video+audio itag 18, giving fastest startup & seeking.
+    final unwalledAudio = valid.where((a) => isUnwalledAudioOnlyClient(a.url)).toList();
+    if (unwalledAudio.isNotEmpty) {
+      final u140 = unwalledAudio.cast<Audio?>().firstWhere(
+            (a) => a!.itag == 140,
+            orElse: () => null,
+          );
+      if (u140 != null) return u140;
+
+      final u251 = unwalledAudio.cast<Audio?>().firstWhere(
+            (a) => a!.itag == 251,
+            orElse: () => null,
+          );
+      if (u251 != null) return u251;
+
+      final uPure = unwalledAudio.cast<Audio?>().lastWhere(
+            (a) => a!.itag != 18 && a.bitrate >= 64000,
+            orElse: () => null,
+          );
+      if (uPure != null) return uPure;
+    }
+
+    // For mobile clients without unwalled audio-only guarantees, prefer itag 18 / ratebypass=yes
+    // to avoid the 1 MB PoToken 403 wall.
     final ratebypassStream = valid.cast<Audio?>().firstWhere(
       (a) =>
           (a!.itag == 18 || a.url.contains('ratebypass=yes')) &&
@@ -879,6 +1094,14 @@ class StreamProvider {
   Audio? get lowQualityAudio {
     final valid = validAudioFormats;
     if (valid.isEmpty) return null;
+
+    final unwalled = valid.where((a) => isUnwalledAudioOnlyClient(a.url)).toList();
+    if (unwalled.isNotEmpty) {
+      return unwalled.cast<Audio?>().lastWhere(
+            (a) => a!.itag == 139 || a.itag == 249,
+            orElse: () => unwalled.first,
+          );
+    }
 
     final ratebypass = valid.cast<Audio?>().firstWhere(
       (a) => a!.itag == 18 || a.url.contains('ratebypass=yes'),

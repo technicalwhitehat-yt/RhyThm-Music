@@ -142,7 +142,9 @@ class QuickPicksWidget extends StatelessWidget {
                   itemBuilder: (_, item) {
                     return Listener(
                       onPointerDown: (PointerDownEvent event) {
-                        if (event.buttons == kSecondaryMouseButton) {
+                        if (event.buttons != kSecondaryMouseButton) {
+                          playerController.preResolveSong(content.songList[item]);
+                        } else if (event.buttons == kSecondaryMouseButton) {
                           //show songinfobotomsheet
                           showModalBottomSheet(
                             constraints: const BoxConstraints(maxWidth: 500),

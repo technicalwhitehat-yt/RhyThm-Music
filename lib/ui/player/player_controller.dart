@@ -592,6 +592,19 @@ class PlayerController extends GetxController
     _audioHandler.seek(position);
   }
 
+  void preResolveSong(MediaItem song) {
+    if (song.id.isEmpty) return;
+    _audioHandler.customAction('preResolveSong', {'mediaItem': song});
+  }
+
+  void prewarmSongs(List<MediaItem> songs, {bool prefetchFirstChunk = false}) {
+    if (songs.isEmpty) return;
+    _audioHandler.customAction('prewarmSongs', {
+      'songs': songs,
+      'prefetchFirstChunk': prefetchFirstChunk,
+    });
+  }
+
   void seekByIndex(int index) {
     _audioHandler.customAction("playByIndex", {"index": index});
   }

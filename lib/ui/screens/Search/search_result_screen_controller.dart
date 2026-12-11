@@ -1,8 +1,10 @@
+import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:rhythm_music/ui/screens/Settings/settings_screen_controller.dart';
 
 import '../../../utils/helper.dart';
+import '../../player/player_controller.dart';
 import '../Home/home_screen_controller.dart';
 import '/services/music_service.dart';
 import '/ui/widgets/sort_widget.dart';
@@ -152,6 +154,16 @@ class SearchResultScreenController extends GetxController
         });
       }
       isResultContentFetced.value = true;
+      if (Get.isRegistered<PlayerController>()) {
+        final topSongs = (resultContent['Songs'] as List?)
+                ?.whereType<MediaItem>()
+                .take(3)
+                .toList() ??
+            [];
+        if (topSongs.isNotEmpty) {
+          Get.find<PlayerController>().prewarmSongs(topSongs);
+        }
+      }
     }
   }
 

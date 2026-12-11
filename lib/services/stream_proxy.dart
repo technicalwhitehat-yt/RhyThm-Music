@@ -36,6 +36,16 @@ class StreamProxy {
   /// Callback triggered whenever a song finishes full disk caching (for Golden Rules 2 & 3).
   static void Function(String songId)? onSongCached;
 
+  /// Callback triggered when upstream CDN denies a stream (403/410) so URL cache can evict it.
+  static void Function(String songId)? onStreamForbidden;
+
+  /// Shared persistent HTTP client for upstream googlevideo.com connections (avoids TLS handshake on every seek).
+  static final HttpClient _sharedUpstreamClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 6)
+    ..idleTimeout = const Duration(seconds: 30)
+    ..maxConnectionsPerHost = 6
+    ..autoUncompress = false;
+
   static int get port => _port;
   static bool get isRunning => _server != null;
   static bool get hasActiveUpstreamFetch => _activeUpstreamFetches > 0;
@@ -159,8 +169,14 @@ class StreamProxy {
     final originalUrl = metadata.originalUrl;
     int totalSize = metadata.totalSize;
 
-    // 1. Instant HEAD response (0ms probe, ExoPlayer duration calculation passes immediately)
+    // 1. Instant HEAD response (0ms probe when totalSize known; quick 1-byte probe if unknown so ExoPlayer knows stream is seekable!)
     if (request.method == 'HEAD') {
+      if (totalSize <= 0) {
+        totalSize = await _probeTotalSize(originalUrl);
+        if (totalSize > 0) {
+          metadata.totalSize = totalSize;
+        }
+      }
       request.response.statusCode = HttpStatus.ok;
       request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
       request.response.headers
@@ -359,11 +375,6 @@ class StreamProxy {
 
     // 7. Stream remaining bytes from upstream CDN in bounded adaptive chunks while batching to diskCache
     bool isFirstUpstreamChunk = true;
-    final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 10);
-    client.idleTimeout = const Duration(seconds: 30);
-    client.autoUncompress = false;
-    session.currentClient = client;
 
     String currentUrl = originalUrl;
     int retryCount = 0;
@@ -391,7 +402,8 @@ class StreamProxy {
               : (currentPos + chunkLimit - 1);
           final int expectedChunkBytes = chunkEnd - chunkStart + 1;
 
-          final ytReq = await client.getUrl(chunkUri);
+          final ytReq = await _sharedUpstreamClient.getUrl(chunkUri);
+          session.currentReq = ytReq;
           ytReq.headers.set(HttpHeaders.rangeHeader, 'bytes=$chunkStart-$chunkEnd');
           ytReq.headers.set(
             HttpHeaders.userAgentHeader,
@@ -400,6 +412,7 @@ class StreamProxy {
           ytReq.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
 
           final ytRes = await ytReq.close();
+          session.currentReq = null;
 
           // Learn actual totalSize from upstream headers if unknown
           if (totalSize <= 0) {
@@ -539,7 +552,9 @@ class StreamProxy {
             traceLog('[StreamProxy] Upstream ${ytRes.statusCode} at offset $currentPos for song "$songId". Trying fallback stream...');
             await ytRes.drain();
             if (songId != null) {
+              onStreamForbidden?.call(songId);
               try {
+                await StreamProvider.rerollVisitorData();
                 final freshStream =
                     await StreamProvider.fetch(songId, bypassPrimary: true);
                 final altAudio = freshStream.highestQualityAudio;
@@ -607,9 +622,6 @@ class StreamProxy {
         _activeSessions.remove(sessionKey);
       }
       session.cancel();
-      try {
-        client.close(force: true);
-      } catch (_) {}
       if (!responseHeadersCommitted && upstreamFailedBeforeData) {
         try {
           request.response.headers.removeAll(HttpHeaders.contentLengthHeader);
@@ -622,12 +634,33 @@ class StreamProxy {
       } catch (_) {}
     }
   }
+
+  static Future<int> _probeTotalSize(String url) async {
+    try {
+      final req = await _sharedUpstreamClient
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 3));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+      req.headers.set(HttpHeaders.userAgentHeader, resolveUserAgent(url));
+      req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      final res = await req.close().timeout(const Duration(seconds: 3));
+      final cr = res.headers.value(HttpHeaders.contentRangeHeader);
+      await res.drain();
+      if (cr != null) {
+        final slashIdx = cr.lastIndexOf('/');
+        if (slashIdx != -1) {
+          return int.tryParse(cr.substring(slashIdx + 1).trim()) ?? 0;
+        }
+      }
+    } catch (_) {}
+    return 0;
+  }
 }
 
 class _ActiveSession {
   final int id;
   bool isCancelled = false;
-  HttpClient? currentClient;
+  HttpClientRequest? currentReq;
   StreamSubscription<List<int>>? currentSub;
   Completer<bool>? currentCompleter;
 
@@ -639,8 +672,9 @@ class _ActiveSession {
       currentSub?.cancel();
     } catch (_) {}
     try {
-      currentClient?.close(force: true);
+      currentReq?.abort();
     } catch (_) {}
+    currentReq = null;
     if (currentCompleter != null && !currentCompleter!.isCompleted) {
       currentCompleter!.complete(false);
     }

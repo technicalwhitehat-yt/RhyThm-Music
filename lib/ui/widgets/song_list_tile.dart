@@ -36,7 +36,9 @@ class SongListTile extends StatelessWidget with RemoveSongFromPlaylistMixin {
     final playerController = Get.find<PlayerController>();
     return Listener(
         onPointerDown: (PointerDownEvent event) {
-          if (event.buttons == kSecondaryMouseButton) {
+          if (event.buttons != kSecondaryMouseButton) {
+            playerController.preResolveSong(song);
+          } else if (event.buttons == kSecondaryMouseButton) {
             //show songinfobotomsheet
             showModalBottomSheet(
               constraints: const BoxConstraints(maxWidth: 500),

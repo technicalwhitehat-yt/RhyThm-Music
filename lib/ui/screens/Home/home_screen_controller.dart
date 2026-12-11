@@ -124,6 +124,7 @@ class HomeScreenController extends GetxController {
                 : PlaylistContent.fromJson(e))
             .toList();
         isContentFetched.value = true;
+        _prewarmHomeQuickPicks();
         printINFO("Loaded from offline db");
         return true;
       }
@@ -259,6 +260,7 @@ class HomeScreenController extends GetxController {
       fixedContent.value = parsedFixed;
 
       isContentFetched.value = true;
+      _prewarmHomeQuickPicks();
 
       // set home content last update time
       await cachedHomeScreenData(updateAll: true);
@@ -276,6 +278,16 @@ class HomeScreenController extends GetxController {
         networkError.value = true;
       }
     }
+  }
+
+  void _prewarmHomeQuickPicks() {
+    if (!Get.isRegistered<PlayerController>()) return;
+    final songs = quickPicks.value.songList;
+    if (songs.isEmpty) return;
+    try {
+      Get.find<PlayerController>()
+          .prewarmSongs(songs.take(4).toList(), prefetchFirstChunk: true);
+    } catch (_) {}
   }
 
   List _setContentList(

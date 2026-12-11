@@ -51,7 +51,7 @@ class SettingsScreenController extends GetxController {
   final backgroundPlayEnabled = true.obs;
   final restorePlaybackSession = false.obs;
   final cacheHomeScreenData = true.obs;
-  final currentVersion = "V2.3.1";
+  final currentVersion = "V2.3.2";
   final appStorageType = "internal".obs;
 
   @override

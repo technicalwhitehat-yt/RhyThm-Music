@@ -164,6 +164,44 @@ void main() {
 
       expect(adaptiveOnlyProvider.highestQualityAudio?.itag, equals(140));
     });
+
+    test('highestQualityAudio prefers lightweight audio-only itag 140/251 on unwalled VISIONOS/TVHTML5 clients', () {
+      final visionProvider = StreamProvider(
+        playable: true,
+        statusMSG: 'OK',
+        audioFormats: [
+          Audio(
+            itag: 18,
+            audioCodec: Codec.mp4a,
+            bitrate: 440000,
+            duration: 200000,
+            loudnessDb: -4.0,
+            url: 'https://example.com/v18?c=VISIONOS&ratebypass=yes',
+            size: 12000000,
+          ),
+          Audio(
+            itag: 140,
+            audioCodec: Codec.mp4a,
+            bitrate: 128000,
+            duration: 200000,
+            loudnessDb: -4.0,
+            url: 'https://example.com/v140?c=VISIONOS',
+            size: 3200000,
+          ),
+          Audio(
+            itag: 251,
+            audioCodec: Codec.opus,
+            bitrate: 150000,
+            duration: 200000,
+            loudnessDb: -4.0,
+            url: 'https://example.com/v251?c=VISIONOS',
+            size: 3100000,
+          ),
+        ],
+      );
+
+      expect(visionProvider.highestQualityAudio?.itag, equals(140));
+    });
   });
 
   group('StreamProxy startup and AudioChunkPreloader offline handoff tests', () {

@@ -50,7 +50,7 @@ class _LaunchSplashOverlayState extends State<LaunchSplashOverlay>
       return widget.child;
     }
 
-    String currentVersion = "v2.3.1";
+    String currentVersion = "v2.3.2";
     if (Get.isRegistered<SettingsScreenController>()) {
       final ver = Get.find<SettingsScreenController>().currentVersion;
       if (ver.isNotEmpty) {

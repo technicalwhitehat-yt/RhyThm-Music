@@ -83,12 +83,16 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
   final Set<String> _inFlightPreloads = {};
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   List<ConnectivityResult> _lastConnectivity = [ConnectivityResult.none];
+  bool _isDeviceOffline = false;
   bool _wasPlayingBeforeNetworkInterruption = false;
   Duration _positionBeforeNetworkInterruption = Duration.zero;
+  Duration? _lastSeekTargetPosition;
+  DateTime? _lastSeekTimestamp;
   int? _activeRecoverySeq;
   String? _activeRecoverySongId;
   String? _cachedRuleTriggeredForSongId;
   bool _isTransitioningTrack = false;
+  int _prewarmSeq = 0;
 
   bool get _isSeekInProgress => _preloadScheduler.isSeekInProgress;
 
@@ -116,12 +120,18 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
             androidLoadControl: AndroidLoadControl(
       minBufferDuration: Duration(milliseconds: 2500),
       maxBufferDuration: Duration(milliseconds: 20000),
-      bufferForPlaybackDuration: Duration(milliseconds: 500),
-      bufferForPlaybackAfterRebufferDuration: Duration(milliseconds: 1500),
+      bufferForPlaybackDuration: Duration(milliseconds: 250),
+      bufferForPlaybackAfterRebufferDuration: Duration(milliseconds: 1000),
     )));
+    StreamProvider.warmup();
     _listenToConnectivityChanges();
     if (!GetPlatform.isDesktop) {
       StreamProxy.onSongCached = _onCurrentSongFullyCached;
+      StreamProxy.onStreamForbidden = (songId) {
+        if (Hive.isBoxOpen('SongsUrlCache')) {
+          Hive.box('SongsUrlCache').delete(songId);
+        }
+      };
       StreamProxy.ensureStarted();
     }
     _createCacheDir();
@@ -241,9 +251,14 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
   void _listenToConnectivityChanges() {
     try {
+      Connectivity().checkConnectivity().then((results) {
+        _lastConnectivity = results;
+        _isDeviceOffline = results.every((r) => r == ConnectivityResult.none);
+      }).catchError((_) {});
       _connectivitySubscription = Connectivity().onConnectivityChanged.listen((results) async {
         final wasConnected = _lastConnectivity.any((r) => r != ConnectivityResult.none);
         final isConnected = results.any((r) => r != ConnectivityResult.none);
+        _isDeviceOffline = !isConnected;
         final changedType = wasConnected && isConnected && (_lastConnectivity.toString() != results.toString());
         _lastConnectivity = results;
 
@@ -412,7 +427,12 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
             return;
           }
           if (streamInfo.playable && streamInfo.audio != null) {
-            final lastPos = _player.position;
+            final recentSeek = _lastSeekTargetPosition != null &&
+                _lastSeekTimestamp != null &&
+                DateTime.now().difference(_lastSeekTimestamp!).inSeconds < 10;
+            final lastPos = (recentSeek && _player.position < const Duration(seconds: 2))
+                ? _lastSeekTargetPosition!
+                : _player.position;
             final latestItem = mediaItem.value;
             if (latestItem == null || latestItem.id != targetSongId) return;
             latestItem.extras!['url'] = streamInfo.audio!.url;
@@ -551,6 +571,49 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
       await checkNGetUrl(sId);
     } catch (e) {
       printERROR('[GoldenRule 3] Error resolving +$stepsAhead URL: $e');
+    }
+  }
+
+  Future<void> _prewarmVisibleSongs(
+    List<MediaItem> songs, {
+    bool prefetchFirstChunk = false,
+  }) async {
+    if (songs.isEmpty || _isDeviceOffline || isSongLoading) return;
+    final int seq = ++_prewarmSeq;
+    final targets = songs.where((s) => s.id.isNotEmpty).take(4).toList();
+    if (targets.isEmpty) return;
+
+    // Resolve URLs in parallel batches of 2 so first tap is instant
+    for (int i = 0; i < targets.length; i += 2) {
+      if (seq != _prewarmSeq || isSongLoading) return;
+      final batch = targets.skip(i).take(2);
+      await Future.wait(batch.map((song) async {
+        if (seq != _prewarmSeq || isSongLoading) return;
+        try {
+          final info = await checkNGetUrl(song.id);
+          if (prefetchFirstChunk &&
+              i == 0 &&
+              song.id == targets.first.id &&
+              !_player.playing &&
+              !isSongLoading &&
+              info.playable &&
+              info.audio != null &&
+              info.audio!.url.startsWith('http') &&
+              !AudioChunkPreloader.hasChunk(song.id)) {
+            final audio = info.audio!;
+            final mime =
+                audio.audioCodec.toString().contains('opus') ? 'audio/webm' : 'audio/mp4';
+            await AudioChunkPreloader.prefetchChunk(
+              songId: song.id,
+              url: audio.url,
+              totalSize: audio.size,
+              mimeType: mime,
+              userAgent: StreamProxy.resolveUserAgent(audio.url),
+              isUrlExpired: (u) => isExpired(url: u),
+            );
+          }
+        } catch (_) {}
+      }));
     }
   }
 
@@ -705,6 +768,8 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
   @override
   Future<void> seek(Duration position) async {
+    _lastSeekTargetPosition = position;
+    _lastSeekTimestamp = DateTime.now();
     final songId = (currentIndex != null && currentIndex >= 0 && currentIndex < queue.value.length)
         ? queue.value[currentIndex].id
         : 'unknown';
@@ -1128,17 +1193,23 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         var currentSong = queue.value[currentIndex];
         final isFav = Hive.isBoxOpen("LIBFAV") && Hive.box("LIBFAV").containsKey(currentSong.id);
         SmartAudioCacheManager().recordSongPlay(currentSong.id, isFavorite: isFav);
-        // Stop ExoPlayer FIRST cleanly before cancelling previous StreamProxy sockets so no stale socket error fires
-        try {
-          await _player.stop();
-        } catch (_) {}
+        final isNewUrlReq = extras['newUrl'] ?? false;
+        final bool restoreSession = extras['restoreSession'] ?? false;
+
+        // Overlap stream URL lookup with stopping the previous track
+        final futureStreamInfo = checkNGetUrl(currentSong.id, generateNewUrl: isNewUrlReq);
+
+        // Stop ExoPlayer cleanly before cancelling previous StreamProxy sockets so no stale socket error fires
+        if (_player.playing || _player.processingState != ProcessingState.idle) {
+          try {
+            await _player.stop();
+          } catch (_) {}
+        }
         if (thisRequestSeq != _playRequestSeq || songIndex != currentIndex) {
           return;
         }
         SmartAudioCacheManager().cancelIfDifferentSong(currentSong.id);
         StreamProxy.cancelSessionsForOtherSongs(currentSong.id);
-        final isNewUrlReq = extras['newUrl'] ?? false;
-        final bool restoreSession = extras['restoreSession'] ?? false;
 
         final trace = (PlaybackTracker.activeTrace != null &&
                 PlaybackTracker.activeTrace!.songId == currentSong.id &&
@@ -1165,7 +1236,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
                         songsUrlCacheBox.get(currentSong.id)['lowQualityAudio']?['url'])
                     ?.toString());
 
-        final streamInfo = await checkNGetUrl(currentSong.id, generateNewUrl: isNewUrlReq);
+        final streamInfo = await futureStreamInfo;
         trace.markResolutionEnd(
           cacheHit: isCached,
           source: isCached ? 'SongsUrlCache (Hive)' : 'YouTube InnerTube API',
@@ -1296,10 +1367,16 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         var currMed = (extras!['mediaItem'] as MediaItem);
         final isFav = Hive.isBoxOpen("LIBFAV") && Hive.box("LIBFAV").containsKey(currMed.id);
         SmartAudioCacheManager().recordSongPlay(currMed.id, isFavorite: isFav);
-        // Stop ExoPlayer FIRST cleanly before cancelling previous StreamProxy sockets
-        try {
-          await _player.stop();
-        } catch (_) {}
+
+        // Start resolving stream URL immediately while stopping previous player
+        final futureStreamInfo = checkNGetUrl(currMed.id);
+
+        // Stop ExoPlayer cleanly before cancelling previous StreamProxy sockets
+        if (_player.playing || _player.processingState != ProcessingState.idle) {
+          try {
+            await _player.stop();
+          } catch (_) {}
+        }
         if (thisRequestSeq != _playRequestSeq) {
           return;
         }
@@ -1325,7 +1402,6 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
                         songsUrlCacheBox.get(currMed.id)['lowQualityAudio']?['url'])
                     ?.toString());
 
-        final futureStreamInfo = checkNGetUrl(currMed.id);
         currentIndex = 0;
         mediaItem.add(currMed);
         if (queue.value.isEmpty || queue.value.length <= 1) {
@@ -1406,6 +1482,20 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         await _player.play();
         _scheduleStablePlaybackPreload();
         _scheduleCurrentSongBackgroundCache();
+        break;
+
+      case 'preResolveSong':
+        final target = extras?['mediaItem'] as MediaItem?;
+        if (target != null && target.id.isNotEmpty) {
+          checkNGetUrl(target.id)
+              .catchError((_) => HMStreamingData(playable: false, statusMSG: ''));
+        }
+        break;
+
+      case 'prewarmSongs':
+        final songs = (extras?['songs'] as List?)?.whereType<MediaItem>().toList() ?? [];
+        final prefetchFirstChunk = (extras?['prefetchFirstChunk'] as bool?) ?? false;
+        _prewarmVisibleSongs(songs, prefetchFirstChunk: prefetchFirstChunk);
         break;
 
       case 'toggleSkipSilence':
@@ -1743,21 +1833,17 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
       return checkNGetUrl(songId, offlineReplacementUrl: true);
     }
 
-    // 3. If track is not fully cached locally, check connectivity (allow if partial chunk exists!)
-    bool isDeviceOffline = false;
-    try {
-      final connResults = await Connectivity().checkConnectivity();
-      isDeviceOffline = connResults.every((r) => r == ConnectivityResult.none);
-      if (isDeviceOffline &&
-          !AudioChunkPreloader.hasChunk(songId) &&
-          !(await SmartAudioCacheManager().hasPartialStartChunk(songId))) {
-        printINFO("Cannot stream $songId: Device is offline and song is not cached locally");
-        return HMStreamingData(
-          playable: false,
-          statusMSG: 'Offline: Song is not cached for offline playback',
-        );
-      }
-    } catch (_) {}
+    // 3. If track is not fully cached locally, use cached connectivity state (avoids per-tap IPC delay)
+    final bool isDeviceOffline = _isDeviceOffline;
+    if (isDeviceOffline &&
+        !AudioChunkPreloader.hasChunk(songId) &&
+        !(await SmartAudioCacheManager().hasPartialStartChunk(songId))) {
+      printINFO("Cannot stream $songId: Device is offline and song is not cached locally");
+      return HMStreamingData(
+        playable: false,
+        statusMSG: 'Offline: Song is not cached for offline playback',
+      );
+    }
 
     //check if song stream url is cached and allocate url accordingly
     final songsUrlCacheBox = Hive.box("SongsUrlCache");
@@ -1779,7 +1865,8 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
               final bool isUnattestedAdaptive = candidate != null &&
                   !isDeviceOffline &&
                   candidate.itag != 18 &&
-                  !candidate.url.contains('ratebypass=yes');
+                  !candidate.url.contains('ratebypass=yes') &&
+                  !StreamProvider.isUnwalledAudioOnlyClient(candidate.url);
               if (candidate != null &&
                   (isUnattestedAdaptive ||
                       StreamProvider.isSuspiciousAudioCandidate(
