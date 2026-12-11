@@ -51,7 +51,10 @@ class SettingsScreenController extends GetxController {
   final backgroundPlayEnabled = true.obs;
   final restorePlaybackSession = false.obs;
   final cacheHomeScreenData = true.obs;
-  final currentVersion = "V2.3.2";
+  final maxCacheSizeMb = 0.obs; // 0 = Auto (device-aware smart limit)
+  final wifiAutoCacheEnabled = true.obs;
+  final cacheStatsSummary = ''.obs;
+  final currentVersion = "V2.3.3";
   final appStorageType = "internal".obs;
 
   @override
@@ -102,8 +105,11 @@ class SettingsScreenController extends GetxController {
     restorePlaybackSession.value =
         setBox.get("restrorePlaybackSession") ?? false;
     cacheHomeScreenData.value = setBox.get("cacheHomeScreenData") ?? true;
+    maxCacheSizeMb.value = setBox.get("maxCacheSizeMb") ?? 0;
+    wifiAutoCacheEnabled.value = setBox.get("wifiAutoCacheEnabled") ?? true;
     streamingQuality.value =
         AudioQuality.values[setBox.get('streamingQuality')];
+    refreshCacheStats();
     playerUi.value = isDesktop ? 0 : (setBox.get('playerUi') ?? 0);
     appStorageType.value = await AppStorageService.getAppStorageType();
     backgroundPlayEnabled.value = setBox.get("backgroundPlayEnabled") ?? true;
@@ -241,11 +247,44 @@ class SettingsScreenController extends GetxController {
     } catch (e) {}
   }
 
+  Future<void> refreshCacheStats() async {
+    try {
+      final stats = await SmartAudioCacheManager().getCacheStats();
+      final usedMb = (stats.usedBytes / (1024 * 1024)).toStringAsFixed(0);
+      final maxGb = (stats.maxBytes / (1024 * 1024 * 1024));
+      final maxLabel = maxGb >= 1.0
+          ? '${maxGb.toStringAsFixed(maxGb % 1 == 0 ? 0 : 1)} GB'
+          : '${(stats.maxBytes / (1024 * 1024)).round()} MB';
+      cacheStatsSummary.value =
+          '$usedMb MB / $maxLabel • ${stats.totalSongs} songs (${stats.pinnedSongs} pinned)';
+    } catch (_) {}
+  }
+
   Future<void> clearAudioCache() async {
     await SmartAudioCacheManager().clearAllCache();
     if (Hive.isBoxOpen('SongsUrlCache')) {
       await Hive.box('SongsUrlCache').clear();
     }
+    await refreshCacheStats();
+  }
+
+  Future<int> clearUnpinnedAudioCache() async {
+    final removed = await SmartAudioCacheManager().clearUnpinnedCache();
+    await refreshCacheStats();
+    return removed;
+  }
+
+  Future<void> setMaxCacheSizeMb(int? mb) async {
+    if (mb == null) return;
+    setBox.put("maxCacheSizeMb", mb);
+    maxCacheSizeMb.value = mb;
+    await SmartAudioCacheManager().runEvictionPolicy();
+    await refreshCacheStats();
+  }
+
+  void toggleWifiAutoCache(bool val) {
+    setBox.put("wifiAutoCacheEnabled", val);
+    wifiAutoCacheEnabled.value = val;
   }
 
   void resetDownloadLocation() async {

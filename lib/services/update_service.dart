@@ -43,7 +43,7 @@ class UpdateService {
       final currentVersion = curVer ??
           (Get.isRegistered<SettingsScreenController>()
               ? Get.find<SettingsScreenController>().currentVersion
-              : "2.3.2");
+              : "2.3.3");
 
       final dio = Dio(
         BaseOptions(

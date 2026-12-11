@@ -332,9 +332,72 @@ class SettingsScreen extends StatelessWidget {
                     ),
                     ListTile(
                       contentPadding: const EdgeInsets.only(left: 5, right: 10),
-                      title: const Text("Clear Song Cache"),
+                      title: const Text("Offline Cache Limit"),
+                      subtitle: Obx(
+                        () => Text(
+                          settingsController.cacheStatsSummary.value.isNotEmpty
+                              ? settingsController.cacheStatsSummary.value
+                              : "Adapts automatically to free device storage.",
+                          style: Theme.of(context).textTheme.bodyMedium,
+                        ),
+                      ),
+                      trailing: Obx(
+                        () => DropdownButton<int>(
+                          dropdownColor: Theme.of(context).cardColor,
+                          underline: const SizedBox.shrink(),
+                          value: ([0, 500, 1024, 2048, 3072, 4096, 5120]
+                                  .contains(settingsController.maxCacheSizeMb.value))
+                              ? settingsController.maxCacheSizeMb.value
+                              : 0,
+                          items: const [
+                            DropdownMenuItem(value: 0, child: Text("Auto")),
+                            DropdownMenuItem(value: 500, child: Text("500 MB")),
+                            DropdownMenuItem(value: 1024, child: Text("1 GB")),
+                            DropdownMenuItem(value: 2048, child: Text("2 GB")),
+                            DropdownMenuItem(value: 3072, child: Text("3 GB")),
+                            DropdownMenuItem(value: 4096, child: Text("4 GB")),
+                            DropdownMenuItem(value: 5120, child: Text("5 GB")),
+                          ],
+                          onChanged: settingsController.setMaxCacheSizeMb,
+                        ),
+                      ),
+                    ),
+                    ListTile(
+                      contentPadding: const EdgeInsets.only(left: 5, right: 10),
+                      title: const Text("Auto-Cache Top Songs (Wi-Fi)"),
                       subtitle: Text(
-                        "Remove temporary cached audio files to free up disk space.",
+                        "Quietly pre-cache favorites and most-played songs on Wi-Fi.",
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                      trailing: Obx(
+                        () => CustSwitch(
+                          value: settingsController.wifiAutoCacheEnabled.value,
+                          onChanged: settingsController.toggleWifiAutoCache,
+                        ),
+                      ),
+                    ),
+                    ListTile(
+                      contentPadding: const EdgeInsets.only(left: 5, right: 10),
+                      title: const Text("Clear Temporary Cache"),
+                      subtitle: Text(
+                        "Free space by removing one-off cached tracks while keeping favorites & top hits.",
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                      onTap: () {
+                        settingsController.clearUnpinnedAudioCache().then((freedBytes) {
+                          final freedMb = (freedBytes / (1024 * 1024)).toStringAsFixed(1);
+                          ScaffoldMessenger.of(Get.context!).showSnackBar(snackbar(
+                              Get.context!,
+                              "Freed $freedMb MB temporary cache (favorites & top hits kept)",
+                              size: SanckBarSize.MEDIUM));
+                        });
+                      },
+                    ),
+                    ListTile(
+                      contentPadding: const EdgeInsets.only(left: 5, right: 10),
+                      title: const Text("Clear All Song Cache"),
+                      subtitle: Text(
+                        "Remove all cached audio files including favorites and pinned tracks.",
                         style: Theme.of(context).textTheme.bodyMedium,
                       ),
                       onTap: () {

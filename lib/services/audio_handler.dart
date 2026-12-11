@@ -79,6 +79,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
   );
   Timer? _stablePlaybackTimer;
   Timer? _backgroundCacheTimer;
+  Timer? _wifiAutoCacheTimer;
   int _preloadRequestSeq = 0;
   final Set<String> _inFlightPreloads = {};
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
@@ -637,9 +638,17 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
   void _listenForDurationChanges() {
     _player.durationStream.listen((duration) async {
+      if (_isTransitioningTrack || isSongLoading) return;
       final currQueue = queue.value;
-      if (currentIndex == null || currQueue.isEmpty || duration == null) return;
-      final currentSong = queue.value[currentIndex];
+      if (currentIndex == null ||
+          currentIndex < 0 ||
+          currentIndex >= currQueue.length ||
+          duration == null) {
+        return;
+      }
+      final currentSong = currQueue[currentIndex];
+      if (mediaItem.value?.id != currentSong.id) return;
+      if (currentSong.duration == duration) return;
       final newMediaItem = currentSong.copyWith(duration: duration);
       queue.value[currentIndex] = newMediaItem;
       mediaItem.add(newMediaItem);
@@ -822,6 +831,14 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
     }
 
     if (queue.value.length > currentIndex + 1) {
+      if (_isDeviceOffline) {
+        for (int i = currentIndex + 1; i < queue.value.length; i++) {
+          if (SmartAudioCacheManager().isSongLocallyCachedSync(queue.value[i].id)) {
+            return i;
+          }
+        }
+        return currentIndex;
+      }
       return currentIndex + 1;
     } else if (queueLoopModeEnabled) {
       return 0;
@@ -935,6 +952,90 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         _triggerCurrentSongBackgroundCache();
       }
     });
+  }
+
+  void _scheduleWifiAutoCache() {
+    _wifiAutoCacheTimer?.cancel();
+    if (!_lastConnectivity.contains(ConnectivityResult.wifi) || _isDeviceOffline) {
+      return;
+    }
+    _wifiAutoCacheTimer = Timer(const Duration(seconds: 12), () {
+      _runWifiAutoCache();
+    });
+  }
+
+  Future<void> _runWifiAutoCache() async {
+    try {
+      if (!Hive.isBoxOpen('AppPrefs')) return;
+      final appPrefs = Hive.box('AppPrefs');
+      final cacheEnabled = appPrefs.get('cacheSongs') ?? true;
+      final wifiAutoCache = appPrefs.get('wifiAutoCacheEnabled') ?? true;
+      if (!cacheEnabled || !wifiAutoCache) return;
+      if (!_lastConnectivity.contains(ConnectivityResult.wifi) || _isDeviceOffline) {
+        return;
+      }
+      if (!_player.playing ||
+          _player.processingState != ProcessingState.ready ||
+          isSongLoading ||
+          _isSeekInProgress ||
+          StreamProxy.hasActiveUpstreamFetch) {
+        return;
+      }
+
+      final playingSongId = mediaItem.value?.id;
+      if (playingSongId != null &&
+          _cachedRuleTriggeredForSongId != playingSongId &&
+          !SmartAudioCacheManager().isSongLocallyCachedSync(playingSongId)) {
+        // Don't interrupt the currently playing track's background completion
+        return;
+      }
+
+      // Only auto-cache library/favorite candidates once the active song has already started/cached cleanly
+      final candidates = SmartAudioCacheManager().getTopAutoCacheCandidates(limit: 2);
+      if (candidates.isEmpty) return;
+
+      for (final songId in candidates) {
+        if (songId == playingSongId) continue;
+        if (!_lastConnectivity.contains(ConnectivityResult.wifi) ||
+            _isDeviceOffline ||
+            isSongLoading ||
+            _isSeekInProgress ||
+            StreamProxy.hasActiveUpstreamFetch ||
+            !_player.playing) {
+          break;
+        }
+        if (SmartAudioCacheManager().isSongLocallyCachedSync(songId)) continue;
+
+        final streamInfo = await checkNGetUrl(songId);
+        if (!streamInfo.playable || streamInfo.audio == null) continue;
+        if (!_lastConnectivity.contains(ConnectivityResult.wifi) ||
+            _isDeviceOffline ||
+            isSongLoading ||
+            _isSeekInProgress ||
+            StreamProxy.hasActiveUpstreamFetch) {
+          break;
+        }
+
+        final audioObj = streamInfo.audio!;
+        final codec = audioObj.audioCodec.toString();
+        final mimeType = codec.contains('opus') ? 'audio/webm' : 'audio/mp4';
+
+        await SmartAudioCacheManager().completeCurrentSongCache(
+          songId: songId,
+          audioUrl: audioObj.url,
+          totalSize: audioObj.size,
+          mimeType: mimeType,
+          shouldYieldBandwidth: () =>
+              StreamProxy.hasActiveUpstreamFetch ||
+              _isSeekInProgress ||
+              isSongLoading ||
+              !_lastConnectivity.contains(ConnectivityResult.wifi) ||
+              !_player.playing,
+        );
+      }
+    } catch (e) {
+      printERROR('Error in _runWifiAutoCache: $e');
+    }
   }
 
   void _triggerCurrentSongBackgroundCache() async {
@@ -1173,6 +1274,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
     switch (name) {
 
       case 'dispose':
+        _wifiAutoCacheTimer?.cancel();
         _connectivitySubscription?.cancel();
         await _player.dispose();
         super.stop();
@@ -1180,6 +1282,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
       case 'playByIndex':
         _backgroundCacheTimer?.cancel();
+        _wifiAutoCacheTimer?.cancel();
         _preloadScheduler.onTrackTransition(cancelTimer: () => _stablePlaybackTimer?.cancel());
         AudioChunkPreloader.cancelActivePrefetch(reason: 'playByIndex track transition');
         _positionBeforeNetworkInterruption = Duration.zero;
@@ -1320,6 +1423,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         }
         _scheduleStablePlaybackPreload();
         _scheduleCurrentSongBackgroundCache();
+        _scheduleWifiAutoCache();
         break;
 
       case 'checkWithCacheDb':
@@ -1356,6 +1460,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
       case 'setSourceNPlay':
         _backgroundCacheTimer?.cancel();
+        _wifiAutoCacheTimer?.cancel();
         _preloadScheduler.onTrackTransition(cancelTimer: () => _stablePlaybackTimer?.cancel());
         AudioChunkPreloader.cancelActivePrefetch(reason: 'setSourceNPlay track transition');
         _positionBeforeNetworkInterruption = Duration.zero;
@@ -1404,9 +1509,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
         currentIndex = 0;
         mediaItem.add(currMed);
-        if (queue.value.isEmpty || queue.value.length <= 1) {
-          queue.add([currMed]);
-        }
+        queue.add([currMed]);
         final streamInfo = (await futureStreamInfo);
         trace.markResolutionEnd(
           cacheHit: isCached,
@@ -1465,7 +1568,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
 
         if (_player.duration != null) {
           currMed = currMed.copyWith(duration: _player.duration);
-          if (queue.value.isNotEmpty) {
+          if (queue.value.isNotEmpty && queue.value[0].id == currMed.id) {
             queue.value[0] = currMed;
           }
           mediaItem.add(currMed);
@@ -1482,6 +1585,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
         await _player.play();
         _scheduleStablePlaybackPreload();
         _scheduleCurrentSongBackgroundCache();
+        _scheduleWifiAutoCache();
         break;
 
       case 'preResolveSong':

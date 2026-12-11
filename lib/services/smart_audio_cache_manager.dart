@@ -282,13 +282,15 @@ class SmartAudioCacheManager {
 
   Directory? _cacheDir;
   bool _initialized = false;
+  Future<void>? _activeEviction;
+  bool _evictionPendingRerun = false;
 
   bool get isInitialized => _initialized;
 
-  Future<void> init() async {
-    if (_initialized) return;
+  Future<void> init({Directory? overrideBaseDir, bool forceReinit = false}) async {
+    if (_initialized && !forceReinit) return;
     try {
-      final baseDir = await getApplicationSupportDirectory();
+      final baseDir = overrideBaseDir ?? await getApplicationSupportDirectory();
       _cacheDir = Directory('${baseDir.path}/smart_audio_cache');
       if (!await _cacheDir!.exists()) {
         await _cacheDir!.create(recursive: true);
@@ -335,10 +337,11 @@ class SmartAudioCacheManager {
   }
 
   /// Computes cache storage cap dynamically based on free device disk space:
-  /// - >= 15 GB free -> 3 GB (3000 MB)
+  /// - >= 30 GB free -> 4 GB (4096 MB)
+  /// - 15 - 30 GB free -> 3 GB (3000 MB)
   /// - 8 - 15 GB free -> 2 GB (2000 MB)
   /// - 3 - 8 GB free -> 1 GB (1000 MB)
-  /// - < 3 GB free -> up to 20% of free space (max 500 MB)
+  /// - < 3 GB free -> up to 20% of free space (150-500 MB)
   Future<int> getDynamicMaxCacheMb() async {
     if (Hive.isBoxOpen('AppPrefs')) {
       final userPref = Hive.box('AppPrefs').get('maxCacheSizeMb');
@@ -352,6 +355,7 @@ class SmartAudioCacheManager {
             await PermissionService.getAvailableStorageBytes(_cacheDir!.path);
         if (freeBytes != null && freeBytes > 0) {
           final freeMb = freeBytes ~/ (1024 * 1024);
+          if (freeMb >= 30 * 1024) return 4096;
           if (freeMb >= 15 * 1024) return 3000;
           if (freeMb >= 8 * 1024) return 2000;
           if (freeMb >= 3 * 1024) return 1000;
@@ -360,6 +364,61 @@ class SmartAudioCacheManager {
       }
     } catch (_) {}
     return defaultMaxCacheMb;
+  }
+
+  /// Fast synchronous check whether a song has a playable local/cached copy.
+  bool isSongLocallyCachedSync(String songId) {
+    if (songId.isEmpty) return false;
+    try {
+      if (Hive.isBoxOpen(boxName)) {
+        final entry = Hive.box(boxName).get(songId);
+        if (entry is Map) {
+          final p = entry['filePath']?.toString();
+          if (p != null && p.isNotEmpty && File(p).existsSync()) return true;
+        }
+      }
+      if (Hive.isBoxOpen('SongDownloads') &&
+          Hive.box('SongDownloads').containsKey(songId)) {
+        return true;
+      }
+      if (Hive.isBoxOpen('SongsCache') &&
+          Hive.box('SongsCache').containsKey(songId)) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Returns top favorite & most-played songIds that are not yet cached locally.
+  List<String> getTopAutoCacheCandidates({int limit = 20}) {
+    final Set<String> seen = {};
+    final List<(String id, int score)> ranked = [];
+    try {
+      if (Hive.isBoxOpen('LIBFAV')) {
+        for (final key in Hive.box('LIBFAV').keys) {
+          final id = key.toString();
+          if (id.isNotEmpty && seen.add(id) && !isSongLocallyCachedSync(id)) {
+            ranked.add((id, 1000 + _getPlayCount(id)));
+          }
+        }
+      }
+      if (Hive.isBoxOpen(statsBoxName)) {
+        final stats = Hive.box(statsBoxName);
+        for (final key in stats.keys) {
+          final id = key.toString();
+          final count = stats.get(id);
+          if (id.isNotEmpty &&
+              count is int &&
+              count >= 2 &&
+              seen.add(id) &&
+              !isSongLocallyCachedSync(id)) {
+            ranked.add((id, count));
+          }
+        }
+      }
+      ranked.sort((a, b) => b.$2.compareTo(a.$2));
+    } catch (_) {}
+    return ranked.take(limit).map((e) => e.$1).toList();
   }
 
   /// Get the complete cached local file path for a song if it exists and is valid.
@@ -568,7 +627,28 @@ class SmartAudioCacheManager {
   }
 
   /// LRU + 60-day eviction; Favorites & songs played >= 3 times are permanently pinned.
-  Future<void> runEvictionPolicy() async {
+  Future<void> runEvictionPolicy() {
+    if (_activeEviction != null) {
+      _evictionPendingRerun = true;
+      return _activeEviction!;
+    }
+    final completer = Completer<void>();
+    _activeEviction = completer.future;
+    () async {
+      try {
+        do {
+          _evictionPendingRerun = false;
+          await _runEvictionPolicyImpl();
+        } while (_evictionPendingRerun);
+      } finally {
+        _activeEviction = null;
+        if (!completer.isCompleted) completer.complete();
+      }
+    }();
+    return _activeEviction!;
+  }
+
+  Future<void> _runEvictionPolicyImpl() async {
     try {
       if (!_initialized) await init();
       if (!Hive.isBoxOpen(boxName)) return;
@@ -650,13 +730,20 @@ class SmartAudioCacheManager {
       }
 
       if (totalSizeBytes > maxCacheBytes) {
-        final unpinned = validEntries.where((e) {
+        final unpinned = <Map<String, dynamic>>[];
+        final softPinned = <Map<String, dynamic>>[]; // playCount >= 3 but not favorite
+
+        for (final e in validEntries) {
           final sId = (e['songId'] as String?) ?? '';
           final isFav = (e['isFavorite'] == true) ||
               (Hive.isBoxOpen('LIBFAV') && Hive.box('LIBFAV').containsKey(sId));
           final plays = max(_getPlayCount(sId), (e['playCount'] as int?) ?? 1);
-          return !isFav && plays < 3;
-        }).toList();
+          if (!isFav && plays < 3) {
+            unpinned.add(e);
+          } else if (!isFav) {
+            softPinned.add({...e, '_plays': plays});
+          }
+        }
 
         unpinned.sort((a, b) {
           final aTime = (a['lastAccessedMs'] as int?) ?? 0;
@@ -678,6 +765,29 @@ class SmartAudioCacheManager {
           }
           await box.delete(sId);
           totalSizeBytes -= sSize;
+        }
+
+        // Tier 2: Only if still over 100% quota, evict least-played / oldest non-favorite pinned tracks
+        if (totalSizeBytes > maxCacheBytes && softPinned.isNotEmpty) {
+          softPinned.sort((a, b) {
+            final pCmp = (a['_plays'] as int).compareTo(b['_plays'] as int);
+            if (pCmp != 0) return pCmp;
+            return ((a['lastAccessedMs'] as int?) ?? 0)
+                .compareTo((b['lastAccessedMs'] as int?) ?? 0);
+          });
+          final softTarget = (maxCacheBytes * 0.95).toInt();
+          for (final entry in softPinned) {
+            if (totalSizeBytes <= softTarget) break;
+            final sId = entry['songId'] as String;
+            final fPath = entry['filePath'] as String?;
+            final sSize = (entry['fileSizeBytes'] as int?) ?? 0;
+            if (fPath != null) {
+              final f = File(fPath);
+              if (await f.exists()) await f.delete();
+            }
+            await box.delete(sId);
+            totalSizeBytes -= sSize;
+          }
         }
       }
     } catch (e) {
@@ -1003,6 +1113,84 @@ class SmartAudioCacheManager {
     } catch (e) {
       printERROR('[SmartAudioCache] Error clearing cache: $e');
     }
+  }
+
+  /// Clears only temporary/unpinned cached songs, preserving Favorites and >=3 play songs.
+  Future<int> clearUnpinnedCache() async {
+    int freedBytes = 0;
+    try {
+      if (!_initialized) await init();
+      if (!Hive.isBoxOpen(boxName)) return 0;
+      final box = Hive.box(boxName);
+      for (final key in box.keys.toList()) {
+        final val = box.get(key);
+        if (val is! Map) continue;
+        final sId = (val['songId'] as String?) ?? key.toString();
+        final isFav = (val['isFavorite'] == true) ||
+            (Hive.isBoxOpen('LIBFAV') && Hive.box('LIBFAV').containsKey(sId));
+        final plays = max(_getPlayCount(sId), (val['playCount'] as int?) ?? 1);
+        if (isFav || plays >= 3) continue;
+
+        final fPath = val['filePath']?.toString();
+        final size = (val['fileSizeBytes'] as int?) ?? 0;
+        if (fPath != null) {
+          final f = File(fPath);
+          if (await f.exists()) await f.delete();
+        }
+        await box.delete(key);
+        freedBytes += size;
+      }
+      // Also clean stale partial chunk folders not currently active
+      if (_cacheDir != null) {
+        final chunksRoot = Directory('${_cacheDir!.path}/chunks');
+        if (await chunksRoot.exists()) {
+          await for (final d in chunksRoot.list()) {
+            if (d is Directory) {
+              final name = d.uri.pathSegments.where((s) => s.isNotEmpty).last;
+              if (!_chunkCaches.containsKey(name) &&
+                  _currentlyDownloadingSongId != name) {
+                try {
+                  await d.delete(recursive: true);
+                } catch (_) {}
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      printERROR('[SmartAudioCache] Error clearing unpinned cache: $e');
+    }
+    return freedBytes;
+  }
+
+  Future<({int usedBytes, int maxBytes, int totalSongs, int pinnedSongs})>
+      getCacheStats() async {
+    if (!_initialized) await init();
+    final maxMb = await getDynamicMaxCacheMb();
+    int used = 0;
+    int totalSongs = 0;
+    int pinnedSongs = 0;
+    try {
+      if (Hive.isBoxOpen(boxName)) {
+        final box = Hive.box(boxName);
+        for (final val in box.values) {
+          if (val is! Map) continue;
+          final sId = val['songId']?.toString() ?? '';
+          used += (val['fileSizeBytes'] as int?) ?? 0;
+          totalSongs++;
+          final isFav = (val['isFavorite'] == true) ||
+              (Hive.isBoxOpen('LIBFAV') && Hive.box('LIBFAV').containsKey(sId));
+          final plays = max(_getPlayCount(sId), (val['playCount'] as int?) ?? 1);
+          if (isFav || plays >= 3) pinnedSongs++;
+        }
+      }
+    } catch (_) {}
+    return (
+      usedBytes: used,
+      maxBytes: maxMb * 1024 * 1024,
+      totalSongs: totalSongs,
+      pinnedSongs: pinnedSongs,
+    );
   }
 
   int getTotalCacheSizeBytes() {

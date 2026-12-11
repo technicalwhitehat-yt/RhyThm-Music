@@ -78,6 +78,7 @@ class PlayerController extends GetxController
 
   var _newSongFlag = true;
   final isCurrentSongBuffered = false.obs;
+  int _pushQueueSeq = 0;
 
   late StreamSubscription<bool> keyboardSubscription;
 
@@ -302,6 +303,7 @@ class PlayerController extends GetxController
   ///songs into Queue
   Future<void> pushSongToQueue(MediaItem? mediaItem,
       {String? playlistid, bool radio = false}) async {
+    final int seq = ++_pushQueueSeq;
     PlaybackTracker.startTrace(
       songId: mediaItem?.id ?? '',
       songTitle: mediaItem?.title ?? '',
@@ -316,17 +318,31 @@ class PlayerController extends GetxController
     /// set global radio mode flag
     isRadioModeOn = radio;
 
+    if (playlistid == null &&
+        mediaItem != null &&
+        !(radio && (currentSong.value?.id == mediaItem.id))) {
+      currentSong.value = mediaItem;
+      progressBarStatus.value = ProgressBarState(
+        buffered: Duration.zero,
+        current: Duration.zero,
+        total: mediaItem.duration ?? Duration.zero,
+      );
+    }
+
     Future.delayed(
       playlistid != null ? Duration.zero : const Duration(milliseconds: 250),
       () async {
+        if (seq != _pushQueueSeq) return;
         try {
           final content = await _musicServices.getWatchPlaylist(
               videoId: mediaItem?.id ?? "", radio: radio, playlistId: playlistid);
+          if (seq != _pushQueueSeq) return;
           radioContinuationParam = content['additionalParamsForNext'];
           if (content['tracks'] != null && (content['tracks'] as List).isNotEmpty) {
             await _audioHandler
                 .updateQueue(List<MediaItem>.from(content['tracks']));
           }
+          if (seq != _pushQueueSeq) return;
           if (isShuffleModeEnabled.isTrue) {
             await _audioHandler.customAction("shuffleCmd", {"index": 0});
           }
@@ -342,6 +358,7 @@ class PlayerController extends GetxController
         }
       },
     ).then((value) async {
+      if (seq != _pushQueueSeq) return;
       if (playlistid != null) {
         _playerPanelCheck();
         await _audioHandler.customAction("playByIndex", {"index": 0});
@@ -358,7 +375,6 @@ class PlayerController extends GetxController
       return;
     }
 
-    //currentSong.value = mediaItem;
     _playerPanelCheck();
     await _audioHandler
         .customAction("setSourceNPlay", {'mediaItem': mediaItem});
@@ -373,8 +389,10 @@ class PlayerController extends GetxController
 
   Future<void> playPlayListSong(List<MediaItem> mediaItems, int index,
       {PlaylingFrom? playfrom}) async {
+    _pushQueueSeq++;
     isRadioModeOn = false;
     if (index >= 0 && index < mediaItems.length) {
+      currentSong.value = mediaItems[index];
       PlaybackTracker.startTrace(
         songId: mediaItems[index].id,
         songTitle: mediaItems[index].title,

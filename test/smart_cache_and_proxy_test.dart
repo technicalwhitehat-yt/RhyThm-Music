@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
 import 'package:rhythm_music/services/audio_chunk_preloader.dart';
 import 'package:rhythm_music/services/smart_audio_cache_manager.dart';
 import 'package:rhythm_music/services/stream_proxy.dart';
@@ -250,6 +251,124 @@ void main() {
       } finally {
         client.close(force: true);
       }
+    });
+  });
+
+  group('SmartAudioCacheManager 2-tier pin eviction, stats & selective clear', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('rhythm_smart_mgr_test_');
+      Hive.init(tempDir.path);
+      await Hive.openBox('AppPrefs');
+      await Hive.openBox('LIBFAV');
+      await Hive.box('AppPrefs').put('maxCacheSizeMb', 1); // 1 MB cap for test
+      await SmartAudioCacheManager().init(
+        overrideBaseDir: tempDir,
+        forceReinit: true,
+      );
+    });
+
+    tearDown(() async {
+      await Hive.close();
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    Future<String> createDummyAudio(String songId, int bytesLen) async {
+      final path = '${SmartAudioCacheManager().cacheDirectory.path}/$songId.m4a';
+      await File(path).writeAsBytes(Uint8List(bytesLen), flush: true);
+      return path;
+    }
+
+    test('Evicts unpinned first, soft-pinned (3+ plays) second, and keeps Favorites last', () async {
+      const chunkLen = 450 * 1024; // 450 KB each -> 3 songs = 1350 KB > 1 MB
+      final unpinnedPath = await createDummyAudio('unpinned_1', chunkLen);
+      final frequentPath = await createDummyAudio('frequent_3x', chunkLen);
+      final favPath = await createDummyAudio('favorite_song', chunkLen);
+
+      await SmartAudioCacheManager().recordSongPlay('frequent_3x');
+      await SmartAudioCacheManager().recordSongPlay('frequent_3x');
+      await SmartAudioCacheManager().recordSongPlay('frequent_3x');
+      await Hive.box('LIBFAV').put('favorite_song', {'id': 'favorite_song'});
+
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'unpinned_1',
+        filePath: unpinnedPath,
+        sizeBytes: chunkLen,
+        isFavorite: false,
+      );
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'frequent_3x',
+        filePath: frequentPath,
+        sizeBytes: chunkLen,
+        isFavorite: false,
+      );
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'favorite_song',
+        filePath: favPath,
+        sizeBytes: chunkLen,
+        isFavorite: true,
+      );
+
+      await SmartAudioCacheManager().runEvictionPolicy();
+
+      // Still > 1 MB with 3 songs (1350 KB). Tier 1 evicts unpinned (drops to 900 KB <= 1 MB),
+      // so both 3+ plays and favorite stay cached.
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('unpinned_1'), isFalse);
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('frequent_3x'), isTrue);
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('favorite_song'), isTrue);
+
+      // Now add another 450 KB favorite so soft-pinned frequent_3x must be evicted in Tier 2
+      final fav2Path = await createDummyAudio('favorite_song_2', chunkLen);
+      await Hive.box('LIBFAV').put('favorite_song_2', {'id': 'favorite_song_2'});
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'favorite_song_2',
+        filePath: fav2Path,
+        sizeBytes: chunkLen,
+        isFavorite: true,
+      );
+      await SmartAudioCacheManager().runEvictionPolicy();
+
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('frequent_3x'), isFalse);
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('favorite_song'), isTrue);
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('favorite_song_2'), isTrue);
+    });
+
+    test('clearUnpinnedCache removes unpinned tracks only and getCacheStats reflects accurate counts', () async {
+      await Hive.box('AppPrefs').put('maxCacheSizeMb', 100);
+      const sizeBytes = 4096;
+      final unpinnedPath = await createDummyAudio('temp_oneoff', sizeBytes);
+      final pinnedPath = await createDummyAudio('fav_keep', sizeBytes);
+      await Hive.box('LIBFAV').put('fav_keep', {'id': 'fav_keep'});
+
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'temp_oneoff',
+        filePath: unpinnedPath,
+        sizeBytes: sizeBytes,
+        isFavorite: false,
+      );
+      await SmartAudioCacheManager().registerCachedFile(
+        songId: 'fav_keep',
+        filePath: pinnedPath,
+        sizeBytes: sizeBytes,
+        isFavorite: true,
+      );
+
+      final beforeStats = await SmartAudioCacheManager().getCacheStats();
+      expect(beforeStats.totalSongs, equals(2));
+      expect(beforeStats.pinnedSongs, equals(1));
+      expect(beforeStats.usedBytes, equals(sizeBytes * 2));
+
+      final freedBytes = await SmartAudioCacheManager().clearUnpinnedCache();
+      expect(freedBytes, equals(sizeBytes));
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('temp_oneoff'), isFalse);
+      expect(SmartAudioCacheManager().isSongLocallyCachedSync('fav_keep'), isTrue);
+
+      final afterStats = await SmartAudioCacheManager().getCacheStats();
+      expect(afterStats.totalSongs, equals(1));
+      expect(afterStats.pinnedSongs, equals(1));
     });
   });
 }
